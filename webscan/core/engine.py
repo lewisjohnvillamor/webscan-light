@@ -75,7 +75,7 @@ def run_scan(options: ScanOptions, progress: ProgressHook | None = None) -> Scan
             progress(stage, done, total)
 
     report("Crawling", 0, 0)
-    crawl_result = crawl(client, landing, max_pages=options.max_pages, max_depth=options.max_depth,
+    crawl_result = crawl(client, landing, max_pages=max(1, options.max_pages), max_depth=options.max_depth,
                          render=options.render, respect_robots=options.respect_robots)
     if not crawl_result.pages:
         probe = client.get(target)

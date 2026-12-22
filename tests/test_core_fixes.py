@@ -38,6 +38,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"partial")
             self.close_connection = True
+        elif self.path == "/login":
+            self.send_response(302)
+            self.send_header("Set-Cookie", "sid=1; Path=/")
+            self.send_header("Location", "/home")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         elif self.path == "/drip":
             self.send_response(200)
             self.end_headers()
@@ -79,6 +85,10 @@ def site():
 def test_broken_bodies_are_an_error_not_a_crash(site, path):
     resp = HttpClient(timeout=3).get(site + path)
     assert not resp.ok or resp.text == "partial"
+
+
+def test_cookies_set_by_a_redirect_are_seen(site):
+    assert HttpClient().get(site + "/login").cookies == ["sid=1; Path=/"]
 
 
 def test_slow_drip_is_cut_off(site):

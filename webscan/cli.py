@@ -286,9 +286,9 @@ def cmd_update(args: argparse.Namespace) -> int:
     from webscan.intel.feeds import Intel
     intel = Intel()
     if args.kev or not args.software:
-        count = len(intel.kev_ids())
+        count = len(intel.kev_ids(refresh=True))
         if not intel.errors:
-            print(f"CISA KEV catalog: {count} entries cached.")
+            print(f"CISA KEV catalog refreshed: {count} entries.")
         if args.kev:
             args.software = []
     total = done = 0

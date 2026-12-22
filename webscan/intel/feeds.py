@@ -171,10 +171,10 @@ class Intel:
                 cache.put("epss", cve.id, {"epss": score, "percentile": percentile})
 
     # -- CISA KEV -----------------------------------------------------------
-    def kev_ids(self) -> set[str]:
-        if self._kev is not None:
+    def kev_ids(self, refresh: bool = False) -> set[str]:
+        if self._kev is not None and not refresh:
             return self._kev
-        cached = cache.get("kev", "catalog", max_age=cache.max_age(self.offline))
+        cached = None if refresh else cache.get("kev", "catalog", max_age=cache.max_age(self.offline))
         if cached is None and not self.offline:
             try:
                 response = self.session.get(KEV_URL, timeout=self.timeout)

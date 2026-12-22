@@ -102,7 +102,7 @@ class HttpClient:
         self.request_count = 0
         self.total_elapsed_ms = 0
         self.session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=0)
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=64, max_retries=0)
         self.session.mount("http://", adapter)
         self.session.mount("https://", adapter)
         self.base_headers = {
@@ -162,7 +162,10 @@ class HttpClient:
                 elapsed_ms=elapsed_ms,
                 request_method=method.upper(),
                 request_headers=headers,
-                cookies=_set_cookie_headers(raw),
+                # A session cookie is often set by the redirect that follows a login.
+                cookies=[cookie for hop in (*raw.history, raw)
+                         if urlparse(hop.url).hostname == urlparse(raw.url).hostname
+                         for cookie in _set_cookie_headers(hop)],
                 history=[h.url for h in raw.history],
             )
             raw.close()
