@@ -56,7 +56,8 @@ def run(target: str, options: ToolOptions) -> ToolReport:
 
     client = HttpClient(timeout=options.timeout, verify_tls=options.verify_tls, delay=options.delay,
                         cookie=options.cookie, cookie_url=base)
-    points = discover(client, base, max_pages=options.max_items or 10, max_depth=2, render=options.render)
+    points = discover(client, base, max_pages=options.max_items or 10, max_depth=2, render=options.render,
+                      cookie=options.cookie)
     report.stats = [("Injection points", str(len(points)))]
     if not points:
         report.sections.append(Section(title="Injection points",

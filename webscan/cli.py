@@ -338,7 +338,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    if report.status == "Finished":
+    if report.status in ("Finished", "Partial"):
         try:
             from webscan.core import history
             history.record(report)

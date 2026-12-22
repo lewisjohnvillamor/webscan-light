@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from webscan.core.http import HttpClient, Response, same_origin
-from webscan.core.spider import crawl
+from webscan.core.spider import crawl, landing_url
 
 
 @dataclass
@@ -59,9 +59,23 @@ def confirmed_delay(client: HttpClient, point: InjectionPoint, payload: Callable
     return slow if follows else None
 
 
+def active_base(client: HttpClient, target: str, cookie: str = "") -> str:
+    """The URL to test: ``target``, or its https/www address when it only redirects there.
+
+    Forms on the landing site post to that origin, so without this none would match.
+    """
+    landing = landing_url(client, target, cookie)
+    port = urlparse(landing).port
+    if same_origin(target, landing) or target.startswith("https://") and not landing.startswith("https://"):
+        return target
+    # Another port on the same host is a different service, not another address of the site.
+    return landing if port in (None, 80, 443, urlparse(target).port) else target
+
+
 def discover(client: HttpClient, target: str, max_pages: int, max_depth: int,
-             render: bool = False) -> list[InjectionPoint]:
+             render: bool = False, cookie: str = "") -> list[InjectionPoint]:
     """Crawl the target and enumerate GET/POST parameters worth testing."""
+    target = active_base(client, target, cookie)
     result = crawl(client, target, max_pages=max_pages, max_depth=max_depth, render=render)
     points: list[InjectionPoint] = []
     seen: set[tuple] = set()

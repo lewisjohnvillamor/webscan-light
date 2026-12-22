@@ -14,6 +14,7 @@ from webscan.core.spider import crawl
 from webscan.core.toolreport import Section, ToolReport
 
 from .base import ToolOptions, tool
+from .injection import active_base
 
 BREAKOUT = '"><b>'
 TEXT_TYPES = {"text", "textarea", "search", "url", "email", "", "hidden"}
@@ -37,9 +38,10 @@ def run(target: str, options: ToolOptions) -> ToolReport:
                           cookie=options.cookie, cookie_url=base)
 
     client = new_client()
-    crawl_result = crawl(client, base, max_pages=options.max_items or 10, max_depth=2,
+    start = active_base(client, base, options.cookie)
+    crawl_result = crawl(client, start, max_pages=options.max_items or 10, max_depth=2,
                          render=options.render)
-    forms = [f for f in crawl_result.forms if same_origin(base, f.action) and any(
+    forms = [f for f in crawl_result.forms if same_origin(start, f.action) and any(
         i.get("type", "") in TEXT_TYPES for i in f.inputs if i.get("name"))]
 
     submitted: list[tuple[str, str, str]] = []  # (marker, form action, field)
@@ -64,7 +66,8 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     # Re-crawl and look for any marker reflected with the raw breakout sequence.
     # A crawl caches its pages, so this one needs a client that has not seen them.
     second = new_client()
-    recrawl = crawl(second, base, max_pages=(options.max_items or 10) + 4, max_depth=2, render=options.render)
+    start = active_base(second, base, options.cookie)
+    recrawl = crawl(second, start, max_pages=(options.max_items or 10) + 4, max_depth=2, render=options.render)
     pages_text = {page.url: page.response.text for page in recrawl.pages}
     rows: list[list[str]] = []
     for marker, action, fields in submitted:

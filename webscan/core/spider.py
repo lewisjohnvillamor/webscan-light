@@ -88,6 +88,31 @@ def same_site(a: str, b: str) -> bool:
     return bool(host_a) and host_a == host_b
 
 
+def landing_url(client: HttpClient, target: str, cookie: str = "", credential_headers: bool = False) -> str:
+    """Where ``target`` redirects to, if that is still the same site (http->https, apex->www).
+
+    Checks judge this URL, so an HTTP address that redirects to HTTPS is not
+    reported as unencrypted. Credentials follow to the landing host, never from
+    HTTPS down to HTTP and never to another site.
+    """
+    first = client.get(target, cache=True)
+    if not first.ok or not same_site(target, first.url):
+        return target
+    final = urldefrag(first.url)[0]
+    downgraded = target.startswith("https://") and not final.startswith("https://")
+    if same_origin(target, final) or downgraded or not (cookie or credential_headers):
+        return final
+
+    client.bind_credentials(final)
+    if cookie:
+        client.set_cookie_string(cookie, final)
+    # The redirect dropped the credentials, so ``final`` may be a login page:
+    # enter the landing origin again where the redirect did, now authenticated.
+    entry = next((url for url in first.history if same_origin(url, final)), final)
+    again = client.get(entry, cache=True)
+    return urldefrag(again.url)[0] if again.ok and same_origin(again.url, final) else final
+
+
 def _safe_join(base: str, href: str) -> str | None:
     try:
         return join(base, href.strip())

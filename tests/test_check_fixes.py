@@ -168,10 +168,10 @@ def test_credentials_do_not_follow_to_another_site(serve):
     ("https://ex.com/", "http://ex.com/", False),
 ])
 def test_credentials_are_never_rebound_to_plain_http(target, final, bound):
-    from webscan.core.engine import _landing_url
+    from webscan.core.spider import landing_url
     client = FakeClient(lambda method, url: reply(url=final))
     client.bind_credentials(target)
-    assert _landing_url(client, ScanOptions(target=target, cookie="sid=1"), target) == final
+    assert landing_url(client, target, "sid=1") == final
     assert client._may_send_credentials(final) is bound
     assert bool(list(client.session.cookies)) is bound
 

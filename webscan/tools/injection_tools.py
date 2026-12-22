@@ -57,7 +57,8 @@ def ssti(target: str, options: ToolOptions) -> ToolReport:
         return report
     client = _client(base, options)
     points = discover(client, base, max_pages=options.max_items or 10, max_depth=2,
-                      render=options.render)
+                      render=options.render,
+                      cookie=options.cookie)
     rows: list[list[str]] = []
     for point in points:
         hit = None
@@ -105,7 +106,8 @@ def cmdi(target: str, options: ToolOptions) -> ToolReport:
         return report
     client = _client(base, options, min_timeout=15)
     points = discover(client, base, max_pages=options.max_items or 8, max_depth=2,
-                      render=options.render)
+                      render=options.render,
+                      cookie=options.cookie)
     rows: list[list[str]] = []
     for point in points:
         original = point.original
@@ -167,7 +169,8 @@ def lfi(target: str, options: ToolOptions) -> ToolReport:
         return report
     client = _client(base, options)
     points = discover(client, base, max_pages=options.max_items or 8, max_depth=2,
-                      render=options.render)
+                      render=options.render,
+                      cookie=options.cookie)
     rows: list[list[str]] = []
     for point in points:
         hit = None

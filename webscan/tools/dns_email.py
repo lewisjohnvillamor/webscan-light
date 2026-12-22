@@ -266,4 +266,5 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     report.sections.append(Section(title="DNS & email records",
                                    table=Table(["Check", "Status", "Detail"], rows)))
     report.stats = [("Nameservers", str(len(nameservers))), ("Checks", str(len(rows)))]
-    return report.finish("Failed" if len(failed) == len(rows) else "Finished")
+    # "Partial" is not used as a baseline for new-finding alerts.
+    return report.finish("Failed" if len(failed) == len(rows) else "Partial" if failed else "Finished")

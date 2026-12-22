@@ -191,7 +191,8 @@ webscan update f5:nginx@1.18.0 php:php@8.2  # pre-warm CVEs for your stack
 ```
 
 Run it from cron/systemd nightly. NVD is the source of truth and updates
-continuously; if you never refresh you keep working from the last fetch.
+continuously. A scan refetches entries older than 24h; `--offline` scans use
+whatever was fetched last, however old.
 
 ### HTTP request logger
 

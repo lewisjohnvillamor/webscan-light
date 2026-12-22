@@ -911,3 +911,20 @@ def test_unpinned_actions(tmp_path):
         "- uses: github/codeql-action/init@v3\n- uses: 'actions/checkout@v4'\n- uses: ./local\n"
         "- uses: actions/cache@" + "a" * 40 + "\n")})
     assert [row[2] for row in found["cfg_unpinned_action"]] == ["github/codeql-action/init@v3", "actions/checkout@v4"]
+
+
+@pytest.mark.parametrize("target,landing,expected", [
+    ("http://a.test/?q=1", "https://a.test/?q=1", "https://a.test/?q=1"),
+    ("https://a.test/", "https://www.a.test/", "https://www.a.test/"),
+    ("http://a.test/r?q=1", "http://a.test/home", "http://a.test/r?q=1"),  # same origin: test what was asked
+    ("https://a.test/", "http://a.test/", "https://a.test/"),
+    ("http://a.test/", "https://other.test/", "http://a.test/"),
+    ("http://a.test/", "http://a.test:9000/", "http://a.test/"),
+])
+def test_active_tools_follow_the_site_to_its_landing_address(target, landing, expected):
+    from types import SimpleNamespace
+
+    from webscan.tools.injection import active_base
+
+    client = SimpleNamespace(get=lambda url, **_: SimpleNamespace(ok=True, url=landing, history=[url]))
+    assert active_base(client, target) == expected
