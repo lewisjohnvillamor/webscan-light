@@ -34,6 +34,7 @@ class ScanOptions:
     delay: float = 0.0
     render: bool = False
     respect_robots: bool = False
+    authorized: bool = False     # consent to send write methods (PUT/DELETE/CONNECT)
     cookie: str = ""
     login_url: str = ""
     login_data: str = ""
@@ -58,8 +59,9 @@ def run_scan(options: ScanOptions, progress: ProgressHook | None = None) -> Scan
     if options.user_agent:
         client_kwargs["user_agent"] = options.user_agent
     client = HttpClient(**client_kwargs)
+    client.bind_credentials(target)
 
-    _apply_auth(client, options, result)
+    _apply_auth(client, options, target, result)
 
     def report(stage: str, done: int, total: int) -> None:
         if progress:
@@ -86,7 +88,7 @@ def run_scan(options: ScanOptions, progress: ProgressHook | None = None) -> Scan
         client=client,
         crawl=crawl_result,
         tls=tls,
-        shared={"intel": intel, "min_cvss": options.min_cvss},
+        shared={"intel": intel, "min_cvss": options.min_cvss, "authorized": options.authorized},
     )
 
     checks = all_checks()
@@ -136,7 +138,7 @@ def run_scan(options: ScanOptions, progress: ProgressHook | None = None) -> Scan
     return result
 
 
-def _apply_auth(client: HttpClient, options: ScanOptions, result: ScanResult) -> bool:
+def _apply_auth(client: HttpClient, options: ScanOptions, target: str, result: ScanResult) -> bool:
     """Apply cookie / header / form-login authentication before crawling.
 
     Cookies and extra headers are attached to the shared session so every
@@ -147,7 +149,7 @@ def _apply_auth(client: HttpClient, options: ScanOptions, result: ScanResult) ->
 
     applied = False
     if options.cookie:
-        client.set_cookie_string(options.cookie)
+        client.set_cookie_string(options.cookie, target)
         applied = True
     if options.extra_headers.get("Cookie") or options.extra_headers.get("Authorization"):
         applied = True
@@ -159,7 +161,7 @@ def _apply_auth(client: HttpClient, options: ScanOptions, result: ScanResult) ->
         else:
             result.errors.append(f"Login POST to {options.login_url} failed: {resp.error}")
     if applied and options.logged_in:
-        probe = client.get(options.target, cache=False)
+        probe = client.get(target, cache=False)
         if probe.ok and options.logged_in not in probe.text:
             result.errors.append(
                 "Authentication may have failed: the logged-in indicator "

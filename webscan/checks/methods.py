@@ -52,13 +52,17 @@ def http_options(context: ScanContext) -> list[Finding]:
     ]
 
 
-DEBUG_METHODS = ("TRACE", "TRACK", "DEBUG", "PUT", "DELETE", "CONNECT")
+DEBUG_METHODS = ("TRACE", "TRACK", "DEBUG")
+# A server that honours these may create, overwrite or delete content, so they
+# are only sent when the operator has confirmed they may test the target.
+WRITE_METHODS = ("PUT", "DELETE", "CONNECT")
 
 
 @check("debug_methods", "Scanned for enabled HTTP debug methods", order=41)
 def debug_methods(context: ScanContext) -> list[Finding]:
     rows: list[list[str]] = []
-    for method in DEBUG_METHODS:
+    methods = DEBUG_METHODS + (WRITE_METHODS if context.shared.get("authorized") else ())
+    for method in methods:
         response = context.client.request(
             method, context.target, allow_redirects=False, cache=True
         )

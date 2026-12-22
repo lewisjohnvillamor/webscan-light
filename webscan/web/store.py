@@ -1,6 +1,7 @@
 """In-memory registry of jobs started from the web UI (website scan or any tool)."""
 from __future__ import annotations
 
+import logging
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +13,12 @@ from webscan.core import history
 from webscan.core.engine import ScanOptions, run_scan
 from webscan.core.toolreport import ToolReport
 from webscan.tools.base import ToolOptions, get_tool
+
+log = logging.getLogger("webscan")
+
+
+class QueueFull(Exception):
+    """Too much work is already waiting; the caller should retry later."""
 
 
 @dataclass
@@ -27,6 +34,8 @@ class Job:
     total: int = 0
     result: Any = None             # ScanResult or ToolReport
     error: str | None = None
+    upload: bool = False
+    options_key: str | None = None  # identifies the settings, so only like-for-like scans are reused
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     @property
@@ -59,20 +68,34 @@ class Job:
 
 
 class JobStore:
-    def __init__(self, max_jobs: int = 100, max_workers: int = 4) -> None:
+    def __init__(self, max_jobs: int = 100, max_workers: int = 4, max_pending: int = 25,
+                 max_uploads: int = 4) -> None:
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=max_workers)
         self.max_jobs = max_jobs
+        self.max_pending = max_pending
+        self.max_uploads = max_uploads  # extracted archives held on disk at once
+
+    def check_capacity(self, upload: bool = False) -> None:
+        with self._lock:
+            self._check_capacity(upload)
+
+    def _check_capacity(self, upload: bool) -> None:
+        active = [j for j in self._jobs.values() if j.state in ("queued", "running")]
+        if len(active) >= self.max_pending or (
+                upload and sum(j.upload for j in active) >= self.max_uploads):
+            raise QueueFull("Too many scans are already queued. Try again when some have finished.")
 
     def _add(self, job: Job) -> None:
         with self._lock:
+            self._check_capacity(job.upload)
             self._jobs[job.id] = job
             while len(self._jobs) > self.max_jobs:
-                oldest = min(self._jobs.values(), key=lambda j: j.created_at)
-                if oldest.state in ("queued", "running"):
+                done = [j for j in self._jobs.values() if j.state not in ("queued", "running")]
+                if not done:
                     break
-                del self._jobs[oldest.id]
+                del self._jobs[min(done, key=lambda j: j.created_at).id]
 
     def start_website(self, options: ScanOptions) -> Job:
         job = Job(id=uuid.uuid4().hex[:12], kind="website", tool_id="website",
@@ -81,10 +104,13 @@ class JobStore:
         self._pool.submit(self._run_website, job, options)
         return job
 
-    def start_tool(self, tool_id: str, target: str, options: ToolOptions) -> Job:
+    def start_tool(self, tool_id: str, target: str, options: ToolOptions,
+                   options_key: str | None = None) -> Job:
         spec = get_tool(tool_id)
+        if spec and spec.local_fs:
+            raise ValueError(f"{tool_id} reads the local filesystem; use start_upload")
         job = Job(id=uuid.uuid4().hex[:12], kind="tool", tool_id=tool_id,
-                  tool_name=spec.name if spec else tool_id, target=target)
+                  tool_name=spec.name if spec else tool_id, target=target, options_key=options_key)
         self._add(job)
         self._pool.submit(self._run_tool, job, spec, target, options)
         return job
@@ -98,7 +124,7 @@ class JobStore:
         """
         spec = get_tool(tool_id)
         job = Job(id=uuid.uuid4().hex[:12], kind="tool", tool_id=tool_id,
-                  tool_name=spec.name if spec else tool_id, target=display)
+                  tool_name=spec.name if spec else tool_id, target=display, upload=True)
         self._add(job)
         self._pool.submit(self._run_tool, job, spec, scan_dir, options, display, cleanup_dir)
         return job
@@ -115,18 +141,17 @@ class JobStore:
                 job.state = "failed"
                 job.error = job.result.errors[0] if job.result.errors else "scan failed"
             else:
-                job.state, job.stage = "finished", "Finished"
                 _persist(job)
+                job.state, job.stage = "finished", "Finished"
         except Exception as exc:  # noqa: BLE001
             job.state, job.error = "failed", f"{type(exc).__name__}: {exc}"
 
     def _run_tool(self, job: Job, spec, target: str, options: ToolOptions,
                   display: str | None = None, cleanup_dir: str | None = None) -> None:
         job.state = "running"
-        if not spec:
-            job.state, job.error = "failed", f"unknown tool '{job.tool_id}'"
-            return
         try:
+            if not spec:
+                raise ValueError(f"unknown tool '{job.tool_id}'")
             report: ToolReport = spec.func(target, options)
             if display is not None:
                 # Don't leak the server temp path anywhere in the report.
@@ -139,8 +164,8 @@ class JobStore:
             elif report.status == "Failed":
                 job.state, job.error = "failed", (report.errors[0] if report.errors else "failed")
             else:
-                job.state, job.stage = "finished", "Finished"
                 _persist(job)
+                job.state, job.stage = "finished", "Finished"
         except Exception as exc:  # noqa: BLE001
             job.state, job.error = "failed", f"{type(exc).__name__}: {exc}"
         finally:
@@ -160,6 +185,6 @@ class JobStore:
 def _persist(job: Job) -> None:
     """Save a finished job to the database; never let persistence break a scan."""
     try:
-        history.record(job.result, job.id)
+        history.record(job.result, job.id, job.options_key)
     except Exception:  # noqa: BLE001
-        pass  # nosec B110: persistence is best-effort, must not fail a scan
+        log.exception("could not save scan %s", job.id)

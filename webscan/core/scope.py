@@ -33,7 +33,7 @@ METADATA_IPS = {"169.254.169.254", "fd00:ec2::254", "100.100.100.200"}
 MAX_ADDRESSES = 65536  # widest CIDR/range accepted (an IPv4 /16, an IPv6 /112)
 
 _RANGE_RE = re.compile(r"^(\d{1,3}\.\d{1,3}\.\d{1,3})\.(\d{1,3})-(\d{1,3})$")
-_LABEL_RE = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
+_LABEL_RE = re.compile(r"^(?!-)[a-z0-9_-]{1,63}(?<!-)$")
 
 
 class ScopeError(OSError):
@@ -116,14 +116,18 @@ def _hostname(target: str) -> tuple[str, str]:
         return str(ipaddress.ip_address(host)), ""
     except ValueError:
         pass
-    labels = host.lower().split(".")
+    try:
+        host = host.encode("idna").decode("ascii").lower()  # internationalised names
+    except UnicodeError:
+        return "", "invalid hostname"
+    labels = host.split(".")
     if all(re.fullmatch(r"[0-9x-]+", label) for label in labels):
         # Short or ranged numeric forms ("169.253", "10.0-1.0.1") are parsed
         # differently by resolvers and tools such as nmap.
         return "", "numeric host forms other than a plain IP are not allowed"
     if not all(_LABEL_RE.match(label) for label in labels):
         return "", "invalid hostname"
-    return host.lower(), ""
+    return host, ""
 
 
 def check(target: str, allow_private: bool | None = None) -> tuple[bool, str]:

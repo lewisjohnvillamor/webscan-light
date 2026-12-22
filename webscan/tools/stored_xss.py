@@ -31,7 +31,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
         return report.finish("Blocked")
 
     client = HttpClient(timeout=options.timeout, verify_tls=options.verify_tls, delay=options.delay,
-                        extra_headers={"Cookie": options.cookie} if options.cookie else None)
+                        cookie=options.cookie, cookie_url=base)
     crawl_result = crawl(client, base, max_pages=options.max_items or 10, max_depth=2,
                          render=options.render)
     forms = [f for f in crawl_result.forms if same_origin(base, f.action) and any(

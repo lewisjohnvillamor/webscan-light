@@ -16,7 +16,7 @@ from webscan.core.toolreport import ToolReport
 from . import database
 
 
-def record(result, scan_id: str | None = None) -> str:
+def record(result, scan_id: str | None = None, options_key: str | None = None) -> str:
     """Render and persist a ScanResult or ToolReport. Returns the row id."""
     from webscan.report import generic, jsonout, sarif
     from webscan.report import html as html_report
@@ -45,7 +45,7 @@ def record(result, scan_id: str | None = None) -> str:
         "created_at": result.start_time.isoformat(),
         "finished_at": (result.finish_time or datetime.now(timezone.utc)).isoformat(),
         "duration": result.duration_seconds,
-        "html": html, "json": json_blob, "sarif": sarif_blob,
+        "html": html, "json": json_blob, "sarif": sarif_blob, "options_key": options_key,
     })
     return scan_id
 

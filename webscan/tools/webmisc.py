@@ -30,7 +30,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     report = ToolReport(tool="webmisc", tool_name="Web Misconfig Scanner", target=base)
     report.params = [("Target", base)]
     client = HttpClient(timeout=options.timeout, verify_tls=options.verify_tls, delay=options.delay,
-                        extra_headers={"Cookie": options.cookie} if options.cookie else None)
+                        cookie=options.cookie, cookie_url=base)
     port = "443/tcp" if urlparse(base).scheme == "https" else "80/tcp"
     checks: list[list[str]] = []
 

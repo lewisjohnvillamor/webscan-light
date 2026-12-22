@@ -1,8 +1,6 @@
 """Scheduler + new-finding alert tests (isolated DB, no real network/notify)."""
 from __future__ import annotations
 
-import tempfile
-
 import pytest
 
 from webscan.core.models import Finding, Severity
@@ -10,10 +8,8 @@ from webscan.core.toolreport import ToolReport
 
 
 @pytest.fixture(autouse=True)
-def _isolated_db(monkeypatch):
-    monkeypatch.setenv("WEBSCAN_DB", tempfile.mktemp(suffix=".db"))
-    import webscan.core.database as db
-    db._INITIALISED = False
+def _isolated_db(monkeypatch, tmp_path):
+    monkeypatch.setenv("WEBSCAN_DB", str(tmp_path / "webscan.db"))
     yield
 
 
@@ -44,10 +40,7 @@ def test_new_finding_triggers_alert(monkeypatch):
 
     sched = scheduler.add_schedule("ssl", "example.com", 60, {})
     scheduler.run_due()                                   # baseline (A)
-    # Force it due again.
-    database.update_schedule_run(sched["id"], "", scheduler._now().isoformat(),
-                                 database.get_schedule(sched["id"])["last_scan_id"])
-    scheduler.run_due()                                   # sees A + B -> B is new
+    assert scheduler.run_schedule(database.get_schedule(sched["id"]))  # A + B: B is new
 
     assert len(alerts) == 1
     titles = [f["title"] for f in alerts[0]["new_findings"]]
@@ -62,9 +55,7 @@ def test_no_alert_when_findings_unchanged(monkeypatch):
 
     sched = scheduler.add_schedule("ssl", "example.com", 60, {})
     scheduler.run_due()
-    database.update_schedule_run(sched["id"], "", scheduler._now().isoformat(),
-                                 database.get_schedule(sched["id"])["last_scan_id"])
-    scheduler.run_due()
+    assert scheduler.run_schedule(database.get_schedule(sched["id"]))
     assert alerts == []
 
 

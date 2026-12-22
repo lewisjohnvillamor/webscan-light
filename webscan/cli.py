@@ -72,6 +72,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="extra request header; repeatable (e.g. a session cookie)")
     scan.add_argument("--cookie", default="", metavar="'a=b; c=d'",
                       help="authenticate with a cookie string (logged-in scanning)")
+    scan.add_argument("--authorized", action="store_true",
+                      help="you may test this target: also try the PUT, DELETE and CONNECT methods, "
+                           "which could change content")
     scan.add_argument("--login-url", default="", help="form-login URL to POST credentials to")
     scan.add_argument("--login-data", default="", metavar="'user=x&pass=y'",
                       help="form-login body (urlencoded) POSTed to --login-url")
@@ -427,9 +430,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
     import os
     exposed = args.host not in ("127.0.0.1", "localhost", "::1")
     if exposed and not os.environ.get("WEBSCAN_TOKEN", "").strip():
-        print("WARNING: binding to a non-loopback address without WEBSCAN_TOKEN set.\n"
-              "         Anyone who can reach this port can drive scans from your server.\n"
-              "         Set WEBSCAN_TOKEN=<secret> to require authentication.", file=sys.stderr)
+        if os.environ.get("WEBSCAN_NO_AUTH", "").lower() in ("1", "true", "yes", "on"):
+            print("WARNING: WEBSCAN_NO_AUTH is set. Anyone who can reach this port can drive scans "
+                  "from your server.", file=sys.stderr)
+        else:
+            import secrets
+            os.environ["WEBSCAN_TOKEN"] = secrets.token_urlsafe(24)
+            print("No WEBSCAN_TOKEN set for a non-loopback address, so one was generated for this run:\n\n"
+                  f"    {os.environ['WEBSCAN_TOKEN']}\n\n"
+                  "Use it to sign in. Set WEBSCAN_TOKEN=<secret> to keep the same one across restarts.",
+                  file=sys.stderr)
     if exposed and os.environ.get("WEBSCAN_ALLOW_PRIVATE", "").lower() in ("1", "true", "yes", "on"):
         print("WARNING: WEBSCAN_ALLOW_PRIVATE is on and the server is exposed — targets may "
               "include your internal network.", file=sys.stderr)
@@ -462,6 +472,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         logged_in=args.logged_in,
         user_agent=args.user_agent,
         extra_headers=_parse_headers(args.header),
+        authorized=args.authorized,
         only=[i.strip() for i in args.only.split(",") if i.strip()],
         skip=[i.strip() for i in args.skip.split(",") if i.strip()],
     )

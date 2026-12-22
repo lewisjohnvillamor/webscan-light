@@ -129,7 +129,8 @@ def _sitemap_urls(client: HttpClient, sitemap_url: str, _depth: int = 0) -> list
     if tag == "sitemapindex":
         urls: list[str] = []
         for loc in locs[:10]:
-            urls.extend(_sitemap_urls(client, loc, _depth + 1))
+            if same_origin(sitemap_url, loc):
+                urls.extend(_sitemap_urls(client, loc, _depth + 1))
         return urls
     return locs
 

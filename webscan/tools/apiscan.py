@@ -25,7 +25,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     report = ToolReport(tool="api", tool_name="API Scanner", target=base)
     report.params = [("Base URL", base)]
     client = HttpClient(timeout=options.timeout, verify_tls=options.verify_tls, delay=options.delay,
-                        extra_headers={"Cookie": options.cookie} if options.cookie else None)
+                        cookie=options.cookie, cookie_url=base)
 
     found_rows: list[list[str]] = []
     for path in DEFINITION_PATHS:

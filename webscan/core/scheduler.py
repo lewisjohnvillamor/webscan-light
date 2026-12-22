@@ -7,11 +7,14 @@ and fires a notification for any *new* finding.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
 from . import database, history, notify, scope
+
+log = logging.getLogger("webscan")
 
 
 def _now() -> datetime:
@@ -55,7 +58,8 @@ def _run_one(tool_id: str, target: str, options: dict):
         return run_scan(ScanOptions(
             target=target, offline=options.get("offline", False),
             verify_tls=not options.get("insecure", False),
-            timeout=options.get("timeout", 15), max_pages=options.get("max_items", 15) or 15))
+            timeout=options.get("timeout", 15), max_pages=options.get("max_items", 15) or 15,
+            authorized=options.get("authorized", False)))
     spec = get_tool(tool_id)
     opts = ToolOptions(
         timeout=options.get("timeout", 10), offline=options.get("offline", False),
@@ -75,36 +79,38 @@ def run_due(now: datetime | None = None) -> int:
             next_run = datetime.fromisoformat(sched["next_run"]) if sched["next_run"] else now
         except (ValueError, TypeError):
             next_run = now
-        if next_run > now:
-            continue
-
-        options = json.loads(sched["options"] or "{}")
-        if scope.connect_guard_active():
-            allowed, _ = scope.check(sched["target"])
-            if not allowed:
-                _reschedule(sched, now)
-                continue
-        try:
-            result = _run_one(sched["tool_id"], sched["target"], options)
-        except Exception:  # noqa: BLE001
-            _reschedule(sched, now)
-            continue
-
-        scan_id = history.record(result)
-        _diff_and_alert(sched, scan_id, result)
-        database.update_schedule_run(
-            sched["id"], last_run=now.isoformat(),
-            next_run=(now + timedelta(seconds=sched["interval_seconds"])).isoformat(),
-            last_scan_id=scan_id)
-        ran += 1
+        if next_run <= now:
+            ran += run_schedule(sched, now)
     return ran
 
 
-def _reschedule(sched: dict, now: datetime) -> None:
-    database.update_schedule_run(
-        sched["id"], last_run=now.isoformat(),
-        next_run=(now + timedelta(seconds=sched["interval_seconds"])).isoformat(),
-        last_scan_id=sched.get("last_scan_id"))
+def run_schedule(sched: dict, now: datetime | None = None) -> bool:
+    """Run one schedule now, whether or not it is due. True if a scan was recorded.
+
+    The next run is booked before the scan starts, so a scan that crashes, or
+    outlasts the poll interval, is neither retried in a loop nor run twice.
+    """
+    now = now or _now()
+    next_run = (now + timedelta(seconds=sched["interval_seconds"])).isoformat()
+    if not database.claim_schedule(sched["id"], sched["next_run"], next_run, now.isoformat()):
+        return False
+    try:
+        if scope.connect_guard_active():
+            allowed, reason = scope.check(sched["target"])
+            if not allowed:
+                log.warning("schedule %s skipped: %s", sched["id"], reason)
+                return False
+        result = _run_one(sched["tool_id"], sched["target"], json.loads(sched["options"] or "{}"))
+        scan_id = history.record(result)
+        # Only a completed scan is a baseline: comparing against a failed one
+        # would report every existing finding as new on the next good run.
+        if result.status == "Finished":
+            _diff_and_alert(sched, scan_id, result)
+            database.set_schedule_scan(sched["id"], scan_id)
+    except Exception:  # noqa: BLE001 - one bad schedule must not stop the others
+        log.exception("schedule %s failed", sched["id"])
+        return False
+    return True
 
 
 def _diff_and_alert(sched: dict, scan_id: str, result) -> None:
@@ -136,19 +142,22 @@ class Scheduler:
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
+        if self._thread and self._thread.is_alive() and not self._stop.is_set():
             return
         database.init_db()
-        self._thread = threading.Thread(target=self._loop, daemon=True, name="webscan-scheduler")
+        # A fresh event per thread: one still finishing a scan keeps its own stop signal.
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, args=(self._stop,), daemon=True,
+                                        name="webscan-scheduler")
         self._thread.start()
 
-    def _loop(self) -> None:
-        while not self._stop.is_set():
+    def _loop(self, stop: threading.Event) -> None:
+        while not stop.is_set():
             try:
                 run_due()
             except Exception:  # noqa: BLE001
                 pass  # nosec B110: one bad schedule must not kill the loop
-            self._stop.wait(self.poll_seconds)
+            stop.wait(self.poll_seconds)
 
     def stop(self) -> None:
         self._stop.set()

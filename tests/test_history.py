@@ -1,17 +1,12 @@
 """Persistence layer tests (isolated SQLite DB via env)."""
 from __future__ import annotations
 
-import tempfile
-
 import pytest
 
 
 @pytest.fixture(autouse=True)
-def _isolated_db(monkeypatch):
-    monkeypatch.setenv("WEBSCAN_DB", tempfile.mktemp(suffix=".db"))
-    # database caches an "initialised" flag; reset it for a fresh file.
-    import webscan.core.database as db
-    db._INITIALISED = False
+def _isolated_db(monkeypatch, tmp_path):
+    monkeypatch.setenv("WEBSCAN_DB", str(tmp_path / "webscan.db"))
     yield
 
 

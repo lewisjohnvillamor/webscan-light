@@ -8,7 +8,7 @@ from webscan.core.models import ScanResult
 
 def test_cookie_string_loaded_into_session():
     client = HttpClient()
-    client.set_cookie_string("session=abc; csrf=def; empty")
+    client.set_cookie_string("session=abc; csrf=def; empty", "https://example.com/")
     jar = dict(client.session.cookies)
     assert jar["session"] == "abc" and jar["csrf"] == "def"
 
@@ -16,7 +16,8 @@ def test_cookie_string_loaded_into_session():
 def test_apply_auth_marks_authenticated():
     client = HttpClient()
     result = ScanResult(target="https://example.com/")
-    applied = _apply_auth(client, ScanOptions(target="https://example.com/", cookie="a=b"), result)
+    applied = _apply_auth(client, ScanOptions(target="https://example.com/", cookie="a=b"),
+                          "https://example.com/", result)
     assert applied and result.authentication is True
     assert dict(client.session.cookies)["a"] == "b"
 

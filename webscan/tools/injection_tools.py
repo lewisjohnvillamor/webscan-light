@@ -31,10 +31,10 @@ def _blocked(report: ToolReport, options: ToolOptions) -> bool:
     return False
 
 
-def _client(options: ToolOptions, min_timeout: float = 0.0) -> HttpClient:
+def _client(base: str, options: ToolOptions, min_timeout: float = 0.0) -> HttpClient:
     return HttpClient(timeout=max(options.timeout, min_timeout), verify_tls=options.verify_tls,
                       delay=options.delay,
-                      extra_headers={"Cookie": options.cookie} if options.cookie else None)
+                      cookie=options.cookie, cookie_url=base)
 
 
 # --------------------------------------------------------------------------- SSTI
@@ -56,7 +56,7 @@ def ssti(target: str, options: ToolOptions) -> ToolReport:
     report.params = [("Target", base), ("Mode", "active (template evaluation probe)")]
     if _blocked(report, options):
         return report
-    client = _client(options)
+    client = _client(base, options)
     points = discover(client, base, max_pages=options.max_items or 10, max_depth=2,
                       render=options.render)
     rows: list[list[str]] = []
@@ -105,7 +105,7 @@ def cmdi(target: str, options: ToolOptions) -> ToolReport:
     report.params = [("Target", base), ("Mode", "active (output + time based)")]
     if _blocked(report, options):
         return report
-    client = _client(options, min_timeout=15)
+    client = _client(base, options, min_timeout=15)
     points = discover(client, base, max_pages=options.max_items or 8, max_depth=2,
                       render=options.render)
     rows: list[list[str]] = []
@@ -176,7 +176,7 @@ def lfi(target: str, options: ToolOptions) -> ToolReport:
     report.params = [("Target", base), ("Mode", "active (file-read probe)")]
     if _blocked(report, options):
         return report
-    client = _client(options)
+    client = _client(base, options)
     points = discover(client, base, max_pages=options.max_items or 8, max_depth=2,
                       render=options.render)
     rows: list[list[str]] = []
