@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import concurrent.futures
+import ipaddress
+import secrets
 
-import requests
-import urllib3
-
+from webscan.core.http import HttpClient
 from webscan.core.models import Confidence, Finding, Severity, Table
 from webscan.core.toolreport import Section, ToolReport
 
@@ -14,16 +14,19 @@ from .dnsutil import resolve
 from .subdomains import _crtsh, _root_domain
 from .wordlists import SUBDOMAINS, load_words
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+def _fetch(client: HttpClient, ip: str, host: str, scheme: str) -> tuple[int, int] | None:
+    netloc = f"[{ip}]" if ":" in ip else ip
+    resp = client.get(f"{scheme}://{netloc}/", headers={"Host": host}, allow_redirects=False)
+    return (resp.status_code, len(resp.content)) if resp.ok else None
 
 
-def _fetch(ip: str, host: str, scheme: str, timeout: float) -> tuple[int, int] | None:
+def _is_ip(host: str) -> bool:
     try:
-        resp = requests.get(f"{scheme}://{ip}/", headers={"Host": host, "User-Agent": "webscan-light"},
-                            timeout=timeout, verify=False, allow_redirects=False)  # nosec B501: vhost probe by IP; cert cannot match the tested Host
-        return resp.status_code, len(resp.content)
-    except requests.RequestException:
-        return None
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
 
 
 @tool(id="vhosts", name="Virtual Host Finder", category="Recon", glyph="🎭", order=42,
@@ -33,27 +36,42 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     domain = _root_domain(target)
     report = ToolReport(tool="vhosts", tool_name="Virtual Host Finder", target=domain)
 
-    ips = resolve(domain, "A", options.timeout)
+    ips = resolve(domain, "A", options.timeout) or resolve(domain, "AAAA", options.timeout)
     if not ips:
         report.errors.append(f"Could not resolve {domain} to an IP.")
         return report.finish("Failed")
     ip = ips[0]
-    scheme = "https"
     report.params = [("Domain", domain), ("IP", ip)]
 
     candidates: set[str] = {domain}
-    if not options.offline:
-        candidates |= _crtsh(domain, options.timeout)
-    for word in load_words(SUBDOMAINS, options.wordlist):
-        candidates.add(f"{word}.{domain}")
+    words = load_words(SUBDOMAINS, options.wordlist)
+    if _is_ip(domain):
+        # Nothing to append guesses to: only full hostnames from a wordlist can be tried.
+        candidates |= {word for word in words if "." in word}
+        if len(candidates) == 1:
+            report.errors.append("An IP address alone gives no names to try. Pass the domain, or a "
+                                 "--wordlist of full hostnames.")
+            return report.finish("Failed")
+    else:
+        if not options.offline:
+            candidates |= _crtsh(domain, options.timeout)
+        candidates |= {f"{word}.{domain}" for word in words}
 
-    baseline = _fetch(ip, f"webscan-nonexistent-{abs(hash(domain)) % 9999}.{domain}", scheme, options.timeout)
-    base_sig = baseline if baseline else (0, 0)
+    # verify off: the probe goes to an IP, so no certificate can match the tested Host.
+    client = HttpClient(timeout=options.timeout, user_agent="webscan-light", verify_tls=False)
+    unknown_host = f"webscan-{secrets.token_hex(6)}." + ("invalid" if _is_ip(domain) else domain)
+    for scheme in ("https", "http"):
+        base_sig = _fetch(client, ip, unknown_host, scheme)
+        if base_sig:
+            break
+    else:
+        report.errors.append(f"No baseline response from {ip}; virtual hosts cannot be told apart without one.")
+        return report.finish("Failed")
 
     rows: list[list[str]] = []
 
     def probe(host: str):
-        result = _fetch(ip, host, scheme, options.timeout)
+        result = _fetch(client, ip, host, scheme)
         if not result:
             return None
         code, size = result

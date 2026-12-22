@@ -6,6 +6,8 @@ would execute). It never delivers a working exploit payload.
 """
 from __future__ import annotations
 
+import secrets
+
 from webscan.core.http import HttpClient, normalize_target, same_origin
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
 from webscan.core.spider import crawl
@@ -21,7 +23,7 @@ TEXT_TYPES = {"text", "textarea", "search", "url", "email", "", "hidden"}
       target_hint="URL", active=True,
       description="Submit markers through forms and detect stored/persistent XSS on re-crawl.")
 def run(target: str, options: ToolOptions) -> ToolReport:
-    base = normalize_target(target)
+    base = normalize_target(target, keep_query=True)
     report = ToolReport(tool="storedxss", tool_name="Stored XSS Detector", target=base)
     report.params = [("Target", base), ("Mode", "active (submit + re-crawl)")]
     if not options.authorized:
@@ -30,16 +32,20 @@ def run(target: str, options: ToolOptions) -> ToolReport:
             "authorization box (UI) to confirm you are permitted to test this target.")
         return report.finish("Blocked")
 
-    client = HttpClient(timeout=options.timeout, verify_tls=options.verify_tls, delay=options.delay,
-                        cookie=options.cookie, cookie_url=base)
+    def new_client() -> HttpClient:
+        return HttpClient(timeout=options.timeout, verify_tls=options.verify_tls, delay=options.delay,
+                          cookie=options.cookie, cookie_url=base)
+
+    client = new_client()
     crawl_result = crawl(client, base, max_pages=options.max_items or 10, max_depth=2,
                          render=options.render)
     forms = [f for f in crawl_result.forms if same_origin(base, f.action) and any(
         i.get("type", "") in TEXT_TYPES for i in f.inputs if i.get("name"))]
 
     submitted: list[tuple[str, str, str]] = []  # (marker, form action, field)
+    run_id = secrets.token_hex(3)  # leftovers of an earlier scan must not count
     for index, form in enumerate(forms):
-        marker = f"wsstored{index}z"
+        marker = f"wsstored{run_id}n{index}z"
         data = {}
         for field in form.inputs:
             name = field.get("name")
@@ -50,12 +56,15 @@ def run(target: str, options: ToolOptions) -> ToolReport:
                 data[name] = f"{marker}{BREAKOUT}"
             else:
                 data[name] = field.get("value", "") or "1"
-        resp = client.request(form.method or "POST", form.action, data=data, cache=False)
+        body = {"params": data} if form.method == "GET" else {"data": data}
+        resp = client.request(form.method or "POST", form.action, cache=False, **body)
         if resp.ok:
             submitted.append((marker, form.action, ", ".join(data)))
 
     # Re-crawl and look for any marker reflected with the raw breakout sequence.
-    recrawl = crawl(client, base, max_pages=(options.max_items or 10) + 4, max_depth=2)
+    # A crawl caches its pages, so this one needs a client that has not seen them.
+    second = new_client()
+    recrawl = crawl(second, base, max_pages=(options.max_items or 10) + 4, max_depth=2, render=options.render)
     pages_text = {page.url: page.response.text for page in recrawl.pages}
     rows: list[list[str]] = []
     for marker, action, fields in submitted:
@@ -84,5 +93,6 @@ def run(target: str, options: ToolOptions) -> ToolReport:
         title=f"Forms submitted ({len(submitted)})",
         intro="No suitable forms were found to test." if not submitted else "",
         table=Table(["Form action", "Fields", "Result"], rows)))
-    report.stats = [("Forms tested", str(len(forms))), ("HTTP requests", str(client.request_count))]
+    report.stats = [("Forms tested", str(len(forms))),
+                    ("HTTP requests", str(client.request_count + second.request_count))]
     return report.finish()

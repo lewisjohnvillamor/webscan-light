@@ -14,14 +14,13 @@ from __future__ import annotations
 import shutil
 import subprocess  # nosec B404: fixed argv list, no shell
 import xml.etree.ElementTree as ET  # nosec B405: parsing our own subprocess output
-from urllib.parse import urlparse
 
 from webscan.core import scope
 from webscan.core.models import Classification, Confidence, Finding, Table
 from webscan.core.toolreport import Section, ToolReport
 
-from ..base import ToolOptions, tool
-from ..ports import RISKY_EXPOSED, parse_ports
+from ..base import ToolOptions, target_host, tool
+from ..ports import RISKY_EXPOSED, parse_ports, ports_error
 
 BINARY = "nmap"
 INSTALL_HINT = (
@@ -47,9 +46,18 @@ def version() -> str:
 
 
 def _host(target: str) -> str:
-    if "://" in target:
-        return urlparse(target).hostname or target.strip()
-    return target.strip().split("/")[0].split(":")[0]
+    return target_host(target) or target.strip()
+
+
+def _port_spec(ports: list[int]) -> str:
+    """nmap's -p syntax with runs collapsed: [1, 2, 3, 80] -> "1-3,80"."""
+    runs: list[list[int]] = []
+    for port in sorted(ports):
+        if runs and port == runs[-1][1] + 1:
+            runs[-1][1] = port
+        else:
+            runs.append([port, port])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
 
 
 @tool(id="nmapscan", name="Nmap (service scan)", category="Recon", glyph="NMP",
@@ -78,6 +86,11 @@ def run(target: str, options: ToolOptions) -> ToolReport:
         report.errors.append("Refusing an unsafe target that begins with '-'.")
         return report.finish("Blocked")
 
+    error = ports_error(options.ports)
+    if error:
+        report.errors.append(error)
+        return report.finish("Failed")
+
     scan_host = host
     if scope.connect_guard_active():
         allowed, reason = scope.check(host)
@@ -93,12 +106,11 @@ def run(target: str, options: ToolOptions) -> ToolReport:
                 return report.finish("Blocked")
 
     ports = parse_ports(options.ports)
-    port_spec = ",".join(str(p) for p in ports) if len(ports) <= 1200 else "1-65535"
     budget = 600.0
 
     command = [
         binary, "-Pn", "-sV", "--version-light", "-T4", "-oX", "-",
-        "--host-timeout", "300s", "-p", port_spec, scan_host,
+        "--host-timeout", "300s", "-p", _port_spec(ports), *(["-6"] if ":" in scan_host else []), scan_host,
     ]
     report.params = [
         ("Host", host), ("Engine", version() or "nmap"),
@@ -117,6 +129,11 @@ def run(target: str, options: ToolOptions) -> ToolReport:
 
     if not (result.stdout or "").strip().startswith("<?xml"):
         report.errors.append((result.stderr or "nmap produced no XML output").strip()[:200])
+        return report.finish("Error")
+
+    problem = _scan_problem(result.stdout)
+    if problem:
+        report.errors.append(f"{problem} {(result.stderr or '').strip()[:200]}".strip())
         return report.finish("Error")
 
     rows, open_ports = _parse(result.stdout)
@@ -142,6 +159,17 @@ def run(target: str, options: ToolOptions) -> ToolReport:
                 classification=Classification(cwe=["CWE-668"]),
             ))
     return report.finish("Finished")
+
+
+def _scan_problem(xml: str) -> str:
+    """Why the output says nothing about the host's ports, or "" when it does."""
+    try:
+        root = ET.fromstring(xml)  # nosec B314: input is our own nmap subprocess output
+    except ET.ParseError:
+        return "nmap stopped before finishing its report."
+    if any(host.get("timedout") == "true" for host in root.iter("host")):
+        return "nmap gave up on the host after 300s."
+    return "" if root.find("host") is not None else "nmap did not scan any host."
 
 
 def _parse(xml: str) -> tuple[list[list[str]], list[int]]:

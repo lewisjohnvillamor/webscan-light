@@ -261,7 +261,7 @@ class HttpClient:
         return int(self.total_elapsed_ms / self.request_count)
 
 
-def normalize_target(target: str) -> str:
+def normalize_target(target: str, keep_query: bool = False) -> str:
     """Accept ``example.com`` as readily as a full URL."""
     target = target.strip()
     if not target:
@@ -274,7 +274,8 @@ def normalize_target(target: str) -> str:
     if not parsed.netloc:
         raise ValueError(f"invalid target: {target}")
     path = parsed.path or "/"
-    return f"{parsed.scheme}://{parsed.netloc}{path}"
+    query = f"?{parsed.query}" if keep_query and parsed.query else ""
+    return f"{parsed.scheme}://{parsed.netloc}{path}{query}"
 
 
 def same_origin(a: str, b: str) -> bool:

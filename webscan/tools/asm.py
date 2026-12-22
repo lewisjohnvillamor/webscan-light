@@ -31,6 +31,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
         try:
             sub = fn()
             report.findings.extend(sub.findings)
+            report.errors.extend(f"{label}: {error}" for error in sub.errors)
             module_rows.append([label, sub.status, f"{len(sub.findings)} findings"])
             return sub
         except Exception as exc:  # noqa: BLE001

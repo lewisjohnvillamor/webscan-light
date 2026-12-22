@@ -16,7 +16,7 @@ from . import recon as recon_tool
 from . import ssl_scan
 from . import subdomains as subdomains_tool
 from . import takeover as takeover_tool
-from .base import ToolOptions, tool
+from .base import ToolOptions, split_target, tool
 from .subdomains import _root_domain
 
 
@@ -28,9 +28,18 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     report = ToolReport(tool="sniper", tool_name="Sniper: Recon Aggregator", target=target)
     report.params = [("Target", target), ("Domain", domain)]
 
+    # Scan the TLS port the target names, unless that port speaks plain HTTP.
+    ssl_target = domain
+    try:
+        port = split_target(target)[1]
+    except ValueError:
+        port = None
+    if port and not target.strip().lower().startswith("http://"):
+        ssl_target = f"[{domain}]:{port}" if ":" in domain else f"{domain}:{port}"
+
     stages: list[tuple[str, callable]] = [
         ("Website Recon", lambda: recon_tool.run(target, options)),
-        ("SSL/TLS", lambda: ssl_scan.run(domain, options)),
+        ("SSL/TLS", lambda: ssl_scan.run(ssl_target, options)),
         ("Port Scan", lambda: ports_tool.run(domain, options)),
         ("Subdomains", lambda: subdomains_tool.run(domain, options)),
         ("Subdomain Takeover", lambda: takeover_tool.run(domain, options)),
@@ -41,12 +50,15 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     # Website vulnerability scan (its own engine) feeds findings + fingerprints.
     try:
         scan = run_scan(ScanOptions(target=target, offline=options.offline,
-                                    verify_tls=options.verify_tls, timeout=options.timeout))
+                                    verify_tls=options.verify_tls, timeout=options.timeout,
+                                    delay=options.delay, cookie=options.cookie, render=options.render,
+                                    authorized=options.authorized))
         for finding in scan.findings:
             report.findings.append(finding)
         counts = scan.rating_counts
         summary_rows.append(["Website Scanner", scan.status,
-                             f"{len(scan.findings)} findings ({counts['High']}H/{counts['Low']}L/{counts['Info']}I)"])
+                             f"{len(scan.findings)} findings (" + "/".join(
+                                 f"{n}{label[0]}" for label, n in counts.items()) + ")"])
     except Exception as exc:  # noqa: BLE001
         report.errors.append(f"Website scan failed: {type(exc).__name__}: {exc}")
         summary_rows.append(["Website Scanner", "Failed", str(exc)[:80]])
@@ -55,6 +67,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
         try:
             sub = runner()
             report.findings.extend(sub.findings)
+            report.errors.extend(f"{label}: {error}" for error in sub.errors)
             # Fold each tool's key section into the aggregate report.
             for section in sub.sections:
                 if section.table and section.table.rows:

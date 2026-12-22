@@ -13,15 +13,16 @@ from __future__ import annotations
 
 import json
 import re
+from itertools import islice
 from pathlib import Path
 
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
 from webscan.core.toolreport import Section, ToolReport
 
 from .base import ToolOptions, tool
-from .manifests import SKIP_DIRS
+from .manifests import read_text, walk_files
 from .secrets import PATTERNS as SECRET_PATTERNS
-from .secrets import PLACEHOLDER, SKIP_EXT, _redact
+from .secrets import _redact, find_secrets, is_env_file, redact_line, skip_file
 
 OWASP_INJ = dict(owasp_2021=["A03 - Injection"], owasp_2025=["A03 - Injection"])
 OWASP_MISC = dict(owasp_2021=["A05 - Security Misconfiguration"],
@@ -33,20 +34,27 @@ OWASP_CRYPTO = dict(owasp_2021=["A02 - Cryptographic Failures"],
 
 # ---- lightweight SAST rules: (id, label, regex, severity, cwe, recommendation, owasp) ----
 SAST = [
-    ("eval", "Dynamic code evaluation (eval)", re.compile(r"\beval\s*\("),
+    ("eval", "Dynamic code evaluation (eval)", re.compile(
+        r"(?<![\w.])eval\s*\(|\b(?:window|globalThis|self)\.eval\s*\("),
      Severity.MEDIUM, ["CWE-95"], "Avoid eval; parse/validate input or use safe alternatives.", OWASP_INJ),
-    ("py_exec", "Dynamic code execution (exec)", re.compile(r"(?<![A-Za-z_])exec\s*\("),
+    ("py_exec", "Dynamic code execution (exec)", re.compile(r"(?<![\w.])exec\s*\("),
      Severity.MEDIUM, ["CWE-95"], "Avoid exec on dynamic input.", OWASP_INJ),
     ("os_command", "Shell command execution", re.compile(
         r"os\.system\s*\(|subprocess\.[A-Za-z_]+\([^)]*shell\s*=\s*True|child_process\.(?:exec|execSync)\s*\("),
      Severity.HIGH, ["CWE-78"], "Never build shell commands from untrusted input; pass argv lists, avoid shell=True.",
      OWASP_INJ),
     ("sql_fmt", "Possible SQL built from a string", re.compile(
-        r"(?i)(?:execute|query|cursor\.execute)\s*\(\s*[f\"'].*(?:select|insert|update|delete|drop)\b.*(?:\{|%s|%d|\"\s*\+|'\s*\+)"),
+        # An f-string or template literal with a placeholder, or a string that is itself
+        # formatted or concatenated; not execute("... %s", params), which is the safe form.
+        r"(?i)(?:execute|query)\s*\(\s*(?:"
+        r"r?f(?:\"|').*\b(?:select|insert|update|delete|drop)\b.*\{|"
+        r"`.*\b(?:select|insert|update|delete|drop)\b.*\$\{|"
+        r"(\"\"\"|\'\'\'|\"|')(?:(?!\1).)*\b(?:select|insert|update|delete|drop)\b(?:(?!\1).)*\1"
+        r"\s*(?:%|\+|\.format\s*\())"),
      Severity.MEDIUM, ["CWE-89"], "Use parameterised queries / prepared statements, never string formatting.",
      OWASP_INJ),
     ("deserialize", "Unsafe deserialization", re.compile(
-        r"pickle\.loads?\s*\(|cPickle\.loads?\s*\(|yaml\.load\s*\((?![^)]*Loader)|marshal\.loads\s*\(|"
+        r"pickle\.loads?\s*\(|cPickle\.loads?\s*\(|yaml\.load\s*\((?!.*Loader)|marshal\.loads\s*\(|"
         r"\bunserialize\s*\(|readObject\s*\("),
      Severity.HIGH, ["CWE-502"], "Avoid deserializing untrusted data; use safe loaders (yaml.safe_load, JSON).",
      OWASP_INJ),
@@ -71,17 +79,22 @@ POPULAR = ["react", "lodash", "express", "chalk", "axios", "next", "vue", "webpa
            "dotenv", "request", "commander", "debug", "async", "moment", "uuid",
            "colors", "cross-env", "node-fetch", "typescript", "eslint", "jest",
            "babel", "rimraf", "yargs", "glob", "bluebird", "underscore"]
+# Well-known packages whose own names happen to be one edit away from those above.
+NOT_TYPOS = {"preact", "nuxt", "vuex", "color", "nest", "tslint", "jslint", "dotenvx", "cuid", "uid", "vite", "text"}
 
 
 def _lev1(a: str, b: str) -> bool:
-    """True if edit distance between a and b is exactly 1 (cheap, bounded)."""
+    """True if a and b are one edit (insert, delete, replace or swap of neighbours) apart."""
     if a == b:
         return False
     la, lb = len(a), len(b)
     if abs(la - lb) > 1:
         return False
     if la == lb:
-        return sum(1 for x, y in zip(a, b, strict=True) if x != y) == 1
+        diffs = [i for i in range(la) if a[i] != b[i]]
+        swapped = len(diffs) == 2 and diffs[1] == diffs[0] + 1 and a[diffs[0]] == b[diffs[1]] and (
+            a[diffs[1]] == b[diffs[0]])
+        return len(diffs) == 1 or swapped
     short, lng = (a, b) if la < lb else (b, a)
     i = j = 0
     diff = 0
@@ -99,32 +112,23 @@ def _lev1(a: str, b: str) -> bool:
 
 def _iter_files(base: Path, max_files: int):
     if base.is_file():
-        yield base
-        return
-    count = 0
-    for p in base.rglob("*"):
-        if count >= max_files:
-            break
-        if not p.is_file():
-            continue
-        if any(part in SKIP_DIRS for part in p.parts):
-            continue
-        if p.suffix.lower() in SKIP_EXT:
-            continue
-        count += 1
-        yield p
+        return iter([base])
+    return islice((p for p in walk_files(base) if not skip_file(p)), max_files)
 
 
-def _read(path: Path) -> str | None:
+def _named(base: Path, name: str):
+    """Every file called ``name`` under ``base`` (or ``base`` itself), outside dependency folders."""
+    if base.is_file():
+        return [base] if base.name == name else []
+    return (p for p in walk_files(base) if p.name == name)
+
+
+def _load_json(path: Path) -> dict:
     try:
-        if path.stat().st_size > 2_000_000:
-            return None
-        raw = path.read_bytes()
-        if b"\x00" in raw[:1024]:
-            return None
-        return raw.decode("utf-8", "replace")
-    except OSError:
-        return None
+        data = json.loads(read_text(path, max_bytes=50_000_000) or "")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _finding(test_id, title, severity, hits, risk, rec, cwe, owasp):
@@ -141,29 +145,21 @@ def _supply_chain(base: Path, rel):
     findings = []
     # own install scripts + typosquats from package.json files
     typos, scripts = [], []
-    for pj in ([base] if base.is_file() and base.name == "package.json"
-               else base.rglob("package.json") if base.is_dir() else []):
-        if any(part in SKIP_DIRS for part in pj.parts):
-            continue
-        txt = _read(pj)
-        if not txt:
-            continue
-        try:
-            data = json.loads(txt)
-        except json.JSONDecodeError:
-            continue
+    for pj in _named(base, "package.json"):
+        data = _load_json(pj)
         r = rel(pj)
         for hook in ("preinstall", "install", "postinstall"):
             if isinstance(data.get("scripts"), dict) and hook in data["scripts"]:
-                scripts.append([r, hook, data["scripts"][hook][:80]])
+                scripts.append([r, hook, redact_line(str(data["scripts"][hook]))[:80]])
         deps = {}
         for key in ("dependencies", "devDependencies", "optionalDependencies"):
             if isinstance(data.get(key), dict):
                 deps.update(data[key])
         for name in deps:
-            base_name = name.split("/")[-1]
+            if name.startswith("@") or name.lower() in NOT_TYPOS:
+                continue  # a scope belongs to one publisher, so its names cannot be squatted
             for pop in POPULAR:
-                if _lev1(base_name.lower(), pop):
+                if _lev1(name.lower(), pop):
                     typos.append([r, name, f"looks like '{pop}'"])
                     break
     if scripts:
@@ -183,31 +179,24 @@ def _supply_chain(base: Path, rel):
 
     # lockfile: install scripts in deps, non-registry sources, missing integrity
     installs, nonreg, nointeg = [], [], []
-    locks = ([base] if base.is_file() and base.name == "package-lock.json"
-             else base.rglob("package-lock.json") if base.is_dir() else [])
-    for lock in locks:
-        if any(part in SKIP_DIRS for part in lock.parts):
-            continue
-        txt = _read(lock)
-        if not txt:
-            continue
-        try:
-            data = json.loads(txt)
-        except json.JSONDecodeError:
-            continue
+    for lock in _named(base, "package-lock.json"):
+        data = _load_json(lock)
         r = rel(lock)
-        for pkgpath, meta in (data.get("packages") or {}).items():
-            if not pkgpath or not isinstance(meta, dict):
+        packages = data.get("packages")
+        for pkgpath, meta in packages.items() if isinstance(packages, dict) else ():
+            if not pkgpath or not isinstance(meta, dict) or meta.get("link"):  # link: a local workspace
                 continue
             nm = pkgpath.split("node_modules/")[-1]
             if meta.get("hasInstallScript"):
                 installs.append([r, nm, "hasInstallScript"])
-            resolved = meta.get("resolved") or ""
+            resolved = str(meta.get("resolved") or "")
+            if resolved.startswith("file:"):
+                continue
             if resolved and not resolved.startswith(("https://registry.npmjs.org/",
                                                      "https://registry.yarnpkg.com/")):
-                nonreg.append([r, nm, resolved[:70]])
+                nonreg.append([r, nm, redact_line(resolved)[:70]])
             if meta.get("version") and resolved and not meta.get("integrity"):
-                nointeg.append([r, nm, meta.get("version", "")])
+                nointeg.append([r, nm, str(meta.get("version", ""))])
     if installs:
         findings.append(_finding(
             "sc_dep_install_scripts", "Dependency runs install scripts", Severity.MEDIUM, installs,
@@ -263,32 +252,40 @@ def _config_iac(base: Path, rel, max_files: int = 20000):
         # committed .env (not examples/templates)
         if (low == ".env" or low.startswith(".env.")) and "example" not in low and "sample" not in low \
                 and "template" not in low and "dist" not in low:
-            txt = _read(path) or ""
+            txt = read_text(path) or ""
             if re.search(r"^[A-Za-z_][A-Za-z0-9_]*\s*=\s*\S", txt, re.M):
                 env_hits.append([rel(path), "1", "committed environment file with values"])
         if not (is_dockerfile or is_yaml):
             continue
-        txt = _read(path)
+        txt = read_text(path)
         if not txt:
             continue
         has_user = False
+        stages: set[str] = set()
         for i, line in enumerate(txt.splitlines(), 1):
             if is_dockerfile:
-                if re.match(r"\s*USER\s+", line):
+                if re.match(r"(?i)\s*USER\s+", line):
                     has_user = True
-                    if re.match(r"\s*USER\s+root\b", line):
+                    if re.match(r"(?i)\s*USER\s+(?:root|0)(?:[:\s]|$)", line):
                         docker_hits.append([rel(path), str(i), "USER root"])
-                if re.search(r"^\s*FROM\s+\S+(?::latest)?\s*$", line) and ":" not in line.split("FROM")[1]:
-                    docker_hits.append([rel(path), str(i), "FROM without a pinned tag"])
-                elif re.search(r"^\s*FROM\s+\S+:latest\b", line):
-                    docker_hits.append([rel(path), str(i), "FROM ...:latest"])
+                m = re.match(r"(?i)\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?", line)
+                if m:
+                    image, tag = m.group(1).lower(), m.group(1).rsplit("/", 1)[-1].partition(":")[2]
+                    # "scratch", an earlier stage and a build argument are not images to pin.
+                    if not (image == "scratch" or image in stages or "$" in image or "@sha256:" in image):
+                        if not tag:
+                            docker_hits.append([rel(path), str(i), "FROM without a pinned tag"])
+                        elif tag == "latest":
+                            docker_hits.append([rel(path), str(i), "FROM ...:latest"])
+                    if m.group(2):
+                        stages.add(m.group(2).lower())
             if is_workflow:
-                m = re.search(r"uses\s*:\s*([A-Za-z0-9._\-]+/[A-Za-z0-9._\-]+)@([^\s#]+)", line)
+                m = re.search(r"uses\s*:\s*['\"]?([\w.-]+/[\w./-]+)@([^\s#'\"]+)", line)
                 if m and not re.fullmatch(r"[0-9a-f]{40}", m.group(2)):
                     unpinned.append([rel(path), str(i), f"{m.group(1)}@{m.group(2)}"])
             for rid, _lbl, rx, _sev, _cwe, _rec in IAC:
                 if rx.search(line):
-                    iac_hits[rid].append([rel(path), str(i), line.strip()[:80]])
+                    iac_hits[rid].append([rel(path), str(i), redact_line(line.strip())[:80]])
         if is_dockerfile and not has_user:
             docker_hits.append([rel(path), "1", "no USER instruction (runs as root)"])
 
@@ -342,7 +339,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
         # SAST patterns only make sense against actual source; secrets are
         # still scanned in every text file (e.g. .env, Dockerfile, config).
         code_file = path.suffix.lower() in CODE_EXT
-        text = _read(path)
+        text = read_text(path)
         if text is None:
             continue
         scanned += 1
@@ -354,11 +351,9 @@ def run(target: str, options: ToolOptions) -> ToolReport:
                 for rid, _lbl, rx, _sev, _cwe, _rec, _ow in SAST:
                     m = rx.search(line)
                     if m:
-                        sast_hits[rid].append([r, str(lineno), line.strip()[:90]])
-            for label, pattern, _sev in SECRET_PATTERNS:
-                m = pattern.search(line)
-                if m and not PLACEHOLDER.search(m.group(0)):
-                    secret_hits.setdefault(label, []).append([r, str(lineno), _redact(m.group(0))])
+                        sast_hits[rid].append([r, str(lineno), redact_line(line.strip())[:90]])
+            for label, value in find_secrets(line, is_env_file(path)):
+                secret_hits.setdefault(label, []).append([r, str(lineno), _redact(value)])
 
     # assemble findings
     for rid, lbl, _rx, sev, cwe, rec, ow in SAST:

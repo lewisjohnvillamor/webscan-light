@@ -6,6 +6,8 @@ execution would be possible. It never delivers a working exploit payload.
 """
 from __future__ import annotations
 
+import re
+
 from webscan.core.http import HttpClient, normalize_target
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
 from webscan.core.toolreport import Section, ToolReport
@@ -16,13 +18,33 @@ from .injection import discover
 MARKER = "wsXSS{n}probe"
 # Characters whose survival (unencoded) makes injection into that context possible.
 BREAKOUT = "<>\"'"
+END = "wsEnd"
+
+
+def _raw_breakout(body: str, marker: str) -> str:
+    """Breakout characters that survive raw where they matter, over every reflection of the probe.
+
+    In text that is "<"; inside a quoted attribute only that attribute's own quote ends it.
+    """
+    for match in re.finditer(re.escape(marker) + r"(.{0,60}?)" + END, body, re.S):
+        reflected = re.sub(r"\\[\"']", "", match.group(1))  # \" does not end a script string
+        raw = "".join(c for c in BREAKOUT if c in reflected)
+        tag_start = body.rfind("<", 0, match.start())
+        if tag_start > body.rfind(">", 0, match.start()):  # inside a tag
+            quote = re.search(r"=\s*([\"'])(?:(?!\1).)*$", body[tag_start:match.start()], re.S)
+            exploitable = (quote.group(1) if quote else ">") in raw
+        else:
+            exploitable = "<" in raw
+        if exploitable:
+            return raw
+    return ""
 
 
 @tool(id="xss", name="XSS Detector", category="Exploit", glyph="⚡", order=70,
       target_hint="URL with parameters", active=True,
       description="Actively test parameters for reflected XSS and report a safe proof of concept.")
 def run(target: str, options: ToolOptions) -> ToolReport:
-    base = normalize_target(target)
+    base = normalize_target(target, keep_query=True)
     report = ToolReport(tool="xss", tool_name="XSS Detector", target=base)
     report.params = [("Target", base), ("Mode", "active (reflection probe)")]
 
@@ -44,7 +66,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     tested_rows: list[list[str]] = []
     for index, point in enumerate(points):
         marker = MARKER.format(n=index)
-        probe = f"{marker}{BREAKOUT}"
+        probe = f"{marker}{BREAKOUT}{END}"
         method, url, data = point.build(probe)
         resp = client.request(method, url, data=data, cache=False)
         if not resp.ok:
@@ -54,14 +76,16 @@ def run(target: str, options: ToolOptions) -> ToolReport:
         raw_breakout = ""
         status = "reflected (encoded)" if reflected else "not reflected"
         if reflected:
-            # Are the raw breakout characters reflected right after our marker?
-            tail = body[body.find(marker) + len(marker): body.find(marker) + len(marker) + 6]
-            raw_breakout = "".join(c for c in BREAKOUT if c in tail)
+            ctype = (resp.header("Content-Type") or "").lower()
+            if ctype and "html" not in ctype and "xml" not in ctype:
+                status = "reflected (not an HTML page)"  # browsers do not run script in it
+            else:
+                raw_breakout = _raw_breakout(body, marker)
             if raw_breakout:
                 status = f"reflected UNENCODED ({raw_breakout})"
         tested_rows.append([point.method, point.param, url if point.method == "GET" else point.url, status])
 
-        if reflected and raw_breakout and ("<" in raw_breakout or '"' in raw_breakout or "'" in raw_breakout):
+        if raw_breakout:
             report.findings.append(Finding(
                 test_id="xss_reflected", title=f"Reflected XSS in parameter '{point.param}'",
                 severity=Severity.HIGH, confidence=Confidence.CONFIRMED,

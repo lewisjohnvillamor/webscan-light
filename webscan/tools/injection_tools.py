@@ -8,14 +8,13 @@ shared injection-point discovery and prefer high-signal, low-impact probes
 from __future__ import annotations
 
 import re
-import time
 
 from webscan.core.http import HttpClient, normalize_target
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
 from webscan.core.toolreport import Section, ToolReport
 
 from .base import ToolOptions, tool
-from .injection import discover
+from .injection import confirmed_delay, discover
 
 INJECTION_CLASS = Classification(cwe=["CWE-94"], owasp_2021=["A3 - Injection"],
                                  owasp_2017=["A1 - Injection"], owasp_2025=["A03 - Injection"])
@@ -39,7 +38,7 @@ def _client(base: str, options: ToolOptions, min_timeout: float = 0.0) -> HttpCl
 
 # --------------------------------------------------------------------------- SSTI
 SSTI_PAYLOADS = [
-    ("{{{{7*7}}}}", "49"),          # Jinja2/Twig  -> zz49zz via prefix below
+    ("{{7*7}}", "49"),              # Jinja2 / Twig
     ("${{7*7}}", "49"),             # some template engines
     ("${7*7}", "49"),               # JSP EL / Freemarker
     ("<%= 7*7 %>", "49"),           # ERB
@@ -51,7 +50,7 @@ SSTI_PAYLOADS = [
       target_hint="URL with parameters", active=True,
       description="Actively test parameters for server-side template injection (SSTI).")
 def ssti(target: str, options: ToolOptions) -> ToolReport:
-    base = normalize_target(target)
+    base = normalize_target(target, keep_query=True)
     report = ToolReport(tool="ssti", tool_name="SSTI Detector", target=base)
     report.params = [("Target", base), ("Mode", "active (template evaluation probe)")]
     if _blocked(report, options):
@@ -65,8 +64,7 @@ def ssti(target: str, options: ToolOptions) -> ToolReport:
         for expr, expected in SSTI_PAYLOADS:
             marker = f"ws{abs(hash(point.param)) % 9973}"
             payload = f"{marker}{expr}{marker}"
-            method, url, data = point.build(payload)
-            resp = client.request(method, url, data=data, cache=False)
+            resp = point.send(client, payload)
             if resp.ok and f"{marker}{expected}{marker}" in resp.text:
                 hit = (expr, payload)
                 break
@@ -93,14 +91,14 @@ def ssti(target: str, options: ToolOptions) -> ToolReport:
 # ------------------------------------------------------------------- command injection
 CMDI_OUTPUT = [(";id", re.compile(r"uid=\d+\(")), ("|id", re.compile(r"uid=\d+\(")),
                ("&&id", re.compile(r"uid=\d+\("))]
-CMDI_SLEEP = ["; sleep {n}", "| sleep {n}", "`sleep {n}`", "$(sleep {n})", "& sleep {n}"]
+CMDI_SLEEP = "; sleep {n}"
 
 
 @tool(id="cmdi", name="Command Injection", category="Exploit", glyph="⌨", order=73,
       target_hint="URL with parameters", active=True,
       description="Actively test parameters for OS command injection (output and time based).")
 def cmdi(target: str, options: ToolOptions) -> ToolReport:
-    base = normalize_target(target)
+    base = normalize_target(target, keep_query=True)
     report = ToolReport(tool="cmdi", tool_name="Command Injection", target=base)
     report.params = [("Target", base), ("Mode", "active (output + time based)")]
     if _blocked(report, options):
@@ -110,30 +108,21 @@ def cmdi(target: str, options: ToolOptions) -> ToolReport:
                       render=options.render)
     rows: list[list[str]] = []
     for point in points:
-        original = point.base_params.get(point.param, "1")
+        original = point.original
         detected = None
-        # 1) Output-based.
+        baseline = point.send(client, original)
+        # 1) Output-based (unless the page shows such text anyway).
         for suffix, pattern in CMDI_OUTPUT:
-            method, url, data = point.build(f"{original}{suffix}")
-            resp = client.request(method, url, data=data, cache=False)
+            if not baseline.ok or pattern.search(baseline.text):
+                break
+            resp = point.send(client, f"{original}{suffix}")
             if resp.ok and pattern.search(resp.text):
                 detected = ("output-based", f"{original}{suffix}")
                 break
-        # 2) Time-based (one confirming pair).
-        if not detected:
-            payload = CMDI_SLEEP[0].format(n=5)
-            method, url, data = point.build(f"{original}{payload}")
-            start = time.monotonic()
-            resp = client.request(method, url, data=data, cache=False)
-            elapsed = time.monotonic() - start
-            if resp.ok and elapsed > 4.5:
-                # confirm with a different duration to rule out a slow endpoint
-                start = time.monotonic()
-                client.request(*point.build(f"{original}{CMDI_SLEEP[0].format(n=2)}")[:2],
-                               data=point.build(f"{original}{CMDI_SLEEP[0].format(n=2)}")[2], cache=False)
-                elapsed2 = time.monotonic() - start
-                if elapsed2 < elapsed - 1.5:
-                    detected = ("time-based", f"{original}{payload}")
+        # 2) Time-based.
+        if not detected and confirmed_delay(
+                client, point, lambda n, base=original: base + CMDI_SLEEP.format(n=n), long=5, short=2):
+            detected = ("time-based", original + CMDI_SLEEP.format(n=5))
         rows.append([point.method, point.param, detected[0] if detected else "no signal"])
         if detected:
             report.findings.append(Finding(
@@ -171,7 +160,7 @@ LFI_SIGNS = [re.compile(r"root:.*:0:0:"), re.compile(r"\[extensions\]", re.I),
       target_hint="URL with parameters", active=True,
       description="Actively test parameters for local file inclusion / path traversal.")
 def lfi(target: str, options: ToolOptions) -> ToolReport:
-    base = normalize_target(target)
+    base = normalize_target(target, keep_query=True)
     report = ToolReport(tool="lfi", tool_name="LFI / Path Traversal", target=base)
     report.params = [("Target", base), ("Mode", "active (file-read probe)")]
     if _blocked(report, options):
@@ -182,10 +171,12 @@ def lfi(target: str, options: ToolOptions) -> ToolReport:
     rows: list[list[str]] = []
     for point in points:
         hit = None
-        for payload in LFI_PAYLOADS:
-            method, url, data = point.build(payload)
-            resp = client.request(method, url, data=data, cache=False)
-            if resp.ok and any(sign.search(resp.text) for sign in LFI_SIGNS):
+        baseline = point.send(client, point.original)
+        # Documentation may quote these files; only what the payload adds is evidence.
+        signs = [sign for sign in LFI_SIGNS if baseline.ok and not sign.search(baseline.text)]
+        for payload in LFI_PAYLOADS if signs else []:
+            resp = point.send(client, payload)
+            if resp.ok and any(sign.search(resp.text) for sign in signs):
                 hit = payload
                 break
         rows.append([point.method, point.param, "vulnerable" if hit else "no signal"])

@@ -3,39 +3,37 @@ from __future__ import annotations
 
 import json
 
-import requests
-
 from webscan.core.http import HttpClient, normalize_target
 from webscan.core.models import Table
 from webscan.core.toolreport import Section, ToolReport
 
 from .base import ToolOptions, tool
 from .dnsutil import resolve
-from .subdomains import _root_domain
+from .subdomains import _root_domain, registrable_domain
 
 
 def _rdap(domain: str, timeout: float) -> list[tuple[str, str]]:
+    client = HttpClient(timeout=timeout, user_agent="webscan-light")
+    resp = client.get(f"https://rdap.org/domain/{domain}")
+    if not resp.ok or resp.status_code != 200:
+        return []
     try:
-        resp = requests.get(f"https://rdap.org/domain/{domain}", timeout=timeout,
-                            headers={"User-Agent": "webscan-light"})
-        if resp.status_code != 200:
-            return []
-        data = resp.json()
-        events = {e.get("eventAction"): e.get("eventDate", "")[:10] for e in data.get("events", [])}
+        data = json.loads(resp.text)
+        events = {e.get("eventAction"): (e.get("eventDate") or "-")[:10] for e in data.get("events") or []}
         registrar = ""
-        for entity in data.get("entities", []):
-            if "registrar" in entity.get("roles", []):
-                for item in entity.get("vcardArray", [[], []])[1]:
+        for entity in data.get("entities") or []:
+            if "registrar" in (entity.get("roles") or []):
+                for item in (entity.get("vcardArray") or [[], []])[1]:
                     if item[0] == "fn":
-                        registrar = item[3]
+                        registrar = str(item[3])
         rows = [("Registrar", registrar or "-"),
                 ("Registered", events.get("registration", "-")),
                 ("Last changed", events.get("last changed", "-")),
                 ("Expires", events.get("expiration", "-")),
-                ("Status", ", ".join(data.get("status", [])) or "-"),
-                ("Nameservers", ", ".join(ns.get("ldhName", "") for ns in data.get("nameservers", [])) or "-")]
+                ("Status", ", ".join(data.get("status") or []) or "-"),
+                ("Nameservers", ", ".join(ns.get("ldhName") or "" for ns in data.get("nameservers") or []) or "-")]
         return rows
-    except (requests.RequestException, json.JSONDecodeError, KeyError, IndexError):
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):  # not the shape RDAP promises
         return []
 
 
@@ -57,7 +55,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
                                    table=Table(columns=["Type", "Value"], rows=dns_rows)))
 
     if not options.offline:
-        rdap_rows = _rdap(domain, options.timeout)
+        rdap_rows = _rdap(registrable_domain(domain), options.timeout)
         if rdap_rows:
             report.sections.append(Section(title="Domain registration (RDAP)", kv=rdap_rows))
 
