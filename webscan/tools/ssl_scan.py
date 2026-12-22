@@ -6,6 +6,7 @@ import ssl
 from datetime import datetime, timezone
 
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
+from webscan.core.tlsinfo import untrusted_cert
 from webscan.core.toolreport import Section, ToolReport
 
 from .base import ToolOptions, split_target, tool
@@ -17,7 +18,6 @@ PROTOCOLS = [
     ("TLSv1.0", ssl.TLSVersion.TLSv1, True),
 ]
 
-X509_V_FLAG_NO_CHECK_TIME = 0x200000  # OpenSSL flag the ssl module does not name
 WEAK_CIPHER_TOKENS = ("RC4", "3DES", "DES", "MD5", "NULL", "EXPORT", "anon", "CBC")
 
 
@@ -27,28 +27,6 @@ def _host_port(target: str) -> tuple[str, int]:
     except ValueError:
         return "", 443
     return host, port or 443
-
-
-def _untrusted_cert(host: str, port: int, timeout: float) -> dict:
-    """Describe a certificate that failed validation; {} if it cannot be decoded."""
-    ctx = ssl._create_unverified_context()  # nosec B323: describing an untrusted cert requires no verification
-    with socket.create_connection((host, port), timeout=timeout) as sock:
-        with ctx.wrap_socket(sock, server_hostname=host) as tls:
-            der = tls.getpeercert(binary_form=True)
-    if not der:
-        return {}
-    # getpeercert() only decodes a certificate that validated, so trust exactly this
-    # one, ignoring its dates, and connect again.
-    try:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.load_verify_locations(cadata=der)
-        ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | X509_V_FLAG_NO_CHECK_TIME
-        with socket.create_connection((host, port), timeout=timeout) as sock:
-            with ctx.wrap_socket(sock, server_hostname=host) as tls:
-                return tls.getpeercert() or {}
-    except (OSError, ValueError):
-        return {}
 
 
 def _parse_date(value: str) -> datetime | None:
@@ -108,13 +86,13 @@ def run(target: str, options: ToolOptions) -> ToolReport:
         trusted = False
         trust_error = exc.verify_message or str(exc)
         try:
-            cert = _untrusted_cert(host, port, options.timeout)
+            cert = untrusted_cert(host, port, options.timeout)
         except OSError:
             pass  # the validation failure is still reported
     except (ssl.SSLError, OSError) as exc:
         # Retry without verification so we can still describe the certificate.
         try:
-            cert = _untrusted_cert(host, port, options.timeout)
+            cert = untrusted_cert(host, port, options.timeout)
             trusted = False
             trust_error = str(exc)
         except OSError as exc2:

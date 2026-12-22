@@ -66,13 +66,15 @@ def discover(client: HttpClient, target: str, max_pages: int, max_depth: int,
     points: list[InjectionPoint] = []
     seen: set[tuple] = set()
 
-    for page in result.pages:
-        query = dict(parse_qsl(urlparse(page.url).query, keep_blank_values=True))
+    for url in dict.fromkeys([*result.requested, *(page.url for page in result.pages)]):
+        if not same_origin(target, url):
+            continue
+        query = dict(parse_qsl(urlparse(url).query, keep_blank_values=True))
         for name in query:
-            key = ("GET", urlparse(page.url).path, name)
+            key = ("GET", urlparse(url).path, name)
             if key not in seen:
                 seen.add(key)
-                points.append(InjectionPoint("GET", page.url, name, query))
+                points.append(InjectionPoint("GET", url, name, query))
 
     for form in result.forms:
         # Payloads go only to the scanned origin, never to a third party the page points at.

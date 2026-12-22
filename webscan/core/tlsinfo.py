@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
+X509_V_FLAG_NO_CHECK_TIME = 0x200000  # OpenSSL flag the ssl module does not name
+
 
 def _parse_cert_date(value: str) -> datetime | None:
     for fmt in ("%b %d %H:%M:%S %Y %Z", "%b  %d %H:%M:%S %Y %Z"):
@@ -39,7 +41,10 @@ def inspect(url: str, timeout: float = 10.0) -> dict[str, Any]:
         info["trusted"] = False
         info["error"] = exc.verify_message or str(exc)
         info["error_code"] = getattr(exc, "verify_code", None)
-        _fill_untrusted(info, host, port, timeout)
+        try:
+            info["cert"] = untrusted_cert(host, port, timeout)
+        except (OSError, ValueError):
+            pass  # nosec B110: the validation failure is still reported
     except (OSError, ssl.SSLError) as exc:
         info["trusted"] = None  # no certificate was judged: refused, timed out, no shared protocol
         info["error"] = f"{type(exc).__name__}: {exc}"
@@ -57,18 +62,26 @@ def inspect(url: str, timeout: float = 10.0) -> dict[str, Any]:
     return info
 
 
-def _fill_untrusted(info: dict[str, Any], host: str, port: int, timeout: float) -> None:
-    """Re-connect without verification so an untrusted cert can still be described."""
+def untrusted_cert(host: str, port: int, timeout: float) -> dict:
+    """Describe a certificate that failed validation; {} if it cannot be decoded."""
+    ctx = ssl._create_unverified_context()  # nosec B323: describing an untrusted cert requires no verification
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        with ctx.wrap_socket(sock, server_hostname=host) as tls:
+            der = tls.getpeercert(binary_form=True)
+    if not der:
+        return {}
+    # getpeercert() only decodes a certificate that validated, so trust exactly this
+    # one, ignoring its dates, and connect again.
     try:
-        context = ssl._create_unverified_context()  # nosec B323: a TLS scanner must inspect untrusted/invalid certs
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.load_verify_locations(cadata=der)
+        ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | X509_V_FLAG_NO_CHECK_TIME
         with socket.create_connection((host, port), timeout=timeout) as sock:
-            with context.wrap_socket(sock, server_hostname=host) as tls_sock:
-                info["protocol"] = tls_sock.version()
-                der = tls_sock.getpeercert(binary_form=True)
-                if der:
-                    info["cert_der_len"] = len(der)
-    except Exception:  # noqa: BLE001 - best effort only
-        pass  # nosec B110: describing an untrusted cert is best-effort
+            with ctx.wrap_socket(sock, server_hostname=host) as tls:
+                return tls.getpeercert() or {}
+    except (OSError, ValueError):
+        return {}
 
 
 def _flatten_name(name: tuple) -> str:

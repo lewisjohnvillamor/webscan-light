@@ -207,7 +207,7 @@ def test_default_output_names(target, prefix, expected):
 def test_update_reports_failures(monkeypatch, capsys):
     from webscan.intel import feeds
 
-    def failing(self):
+    def failing(self, refresh=False):
         self.errors.append("CISA KEV download failed")
         return set()
     monkeypatch.setattr(feeds.Intel, "kev_ids", failing)

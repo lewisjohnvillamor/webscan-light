@@ -769,6 +769,20 @@ def test_manifest_encodings_names_and_location(tmp_path):
     assert set(pairs(manifests.find_and_parse(str(root)))) == {("django", "2.0"), ("flask", "1.0"), ("jinja2", "2.0")}
 
 
+@pytest.mark.parametrize("installed,expected", [("3.2.5", "3.2.14"), ("4.0.1", "4.0.4"), ("4.1.0", "")])
+def test_upgrade_advice_stays_on_the_nearest_fixed_branch(installed, expected):
+    best, _ = deps._upgrade_advice({"name": "django", "version": installed}, ["3.2.13, 4.0.4", "3.2.14, 4.0.3"])
+    assert best == expected
+
+
+@pytest.mark.parametrize("html,title", [
+    ("<html><head><TITLE lang=en> A\n b </TITLE>", "A b"), ("<title>", ""), ("<p>none</p>", ""),
+])
+def test_typosquat_title(html, title):
+    from webscan.tools import typosquat
+    assert typosquat._title(html) == title
+
+
 def test_upgrade_advice_clears_every_advisory():
     dep = {"name": "django", "version": "2.0"}
     assert deps._upgrade_advice(dep, ["2.0.2", "2.2.28", "2.2.9"]) == ("2.2.28", "Upgrade django to 2.2.28 or later.")

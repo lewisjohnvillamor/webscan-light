@@ -14,6 +14,7 @@ from webscan.core import database, history, scheduler
 from webscan.core.engine import ScanOptions, run_scan
 from webscan.core.http import HttpClient
 from webscan.core.models import Finding, Severity
+from webscan.core.spider import crawl
 from webscan.core.toolreport import ToolReport
 
 
@@ -38,7 +39,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"partial")
             self.close_connection = True
-        elif self.path == "/login":
+        elif self.path == "/many":
+            body = "".join(f'<a href="/login?n={i}">x</a>' for i in range(500)).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/login"):
             self.send_response(302)
             self.send_header("Set-Cookie", "sid=1; Path=/")
             self.send_header("Location", "/home")
@@ -139,6 +147,13 @@ def test_write_methods_need_consent(site, authorized):
     assert "TRACE" in sent
     assert ({"PUT", "DELETE", "CONNECT"} <= sent) is authorized
     assert bool({"PUT", "DELETE", "CONNECT"} & sent) is authorized
+
+
+def test_crawl_requests_are_bounded_and_redirectors_remembered(site):
+    result = crawl(HttpClient(), site + "/many", max_pages=5, max_depth=2)
+    assert len(result.pages) == 2  # /many and the page every link redirects to
+    assert len(result.requested) == 25
+    assert "/login?n" in result.injection_points
 
 
 # --- database

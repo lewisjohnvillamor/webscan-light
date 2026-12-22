@@ -69,6 +69,8 @@ class Page:
 @dataclass
 class CrawlResult:
     pages: list[Page] = field(default_factory=list)
+    # Every URL requested, redirectors included: they leave no page of their own.
+    requested: list[str] = field(default_factory=list)
     injection_points: set[str] = field(default_factory=set)
 
     @property
@@ -118,6 +120,7 @@ def _extract(soup: BeautifulSoup, url: str) -> tuple[list[str], list[str], list[
                     "name": field_el.get("name", "") or "",
                     "type": (field_el.get("type") or field_el.name or "").lower(),
                     "id": field_el.get("id", "") or "",
+                    "value": field_el.get("value", "") or "",
                 }
             )
         forms.append(form)
@@ -209,7 +212,9 @@ def crawl(
                 if same_origin(start_url, page_url):
                     queue.append((page_url, max_depth))
 
-    while queue and len(result.pages) < max_pages:
+    # Links that fail or lead off-site yield no page, so requests need a limit too.
+    max_requests = max_pages * 3 + 10
+    while queue and len(result.pages) < max_pages and len(result.requested) < max_requests:
         url, depth = queue.popleft()
         url, _ = urldefrag(url)
         if url in seen:
@@ -221,8 +226,11 @@ def crawl(
             continue
 
         response = client.get(url, cache=True)
+        result.requested.append(url)
         if not response.ok:
             continue
+        for name, _value in parse_qsl(urlparse(url).query):
+            result.injection_points.add(f"{urlparse(url).path}?{name}")
         # Relative links resolve against where a redirect ended up. A scheme/www
         # variant keeps the requested URL: callers filter by the origin they gave.
         page_url, on_site = url, True

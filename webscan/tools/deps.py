@@ -22,9 +22,17 @@ def _version_key(version: str) -> list[tuple]:
 
 
 def _upgrade_advice(dep: dict, fixes: list[str]) -> tuple[str, str]:
-    """(version that clears every advisory or "", recommendation) from one fix per advisory."""
-    # A fix no newer than the installed version belongs to another release branch.
-    usable = [f for f in fixes if re.match(r"v?\d+\.", f) and _version_key(f) > _version_key(dep["version"])]
+    """(version that clears every advisory or "", recommendation), given each advisory's fixed releases.
+
+    An advisory lists one fix per release branch ("3.2.13, 4.0.4"). The nearest one
+    above the installed version applies; one below it belongs to another branch.
+    """
+    usable = []
+    for fix in fixes:
+        newer = [f for f in fix.split(", ")
+                 if re.match(r"v?\d+\.", f) and _version_key(f) > _version_key(dep["version"])]
+        if newer:
+            usable.append(min(newer, key=_version_key))
     if not usable:
         return "", f"Upgrade {dep['name']} to a fixed release (see the advisories)."
     best = max(usable, key=_version_key)

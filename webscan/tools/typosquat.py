@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import concurrent.futures
-import re
 
 from webscan.core.http import HttpClient
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
@@ -49,6 +48,14 @@ def _variants(name: str, tld: str) -> set[str]:
     return domains
 
 
+def _title(html: str) -> str:
+    # Plain searches: a "<title…>(.*?)</title>" regex is quadratic on hostile pages.
+    lowered = html.lower()
+    start = lowered.find(">", max(lowered.find("<title"), 0)) + 1
+    end = lowered.find("</title", start)
+    return " ".join(html[start:end].split())[:60] if "<title" in lowered and start and end > 0 else ""
+
+
 @tool(id="typosquat", name="Typosquat Monitor", category="Recon", glyph="🪪", order=46,
       target_hint="domain (e.g. example.com)",
       description="Generate look-alike domains and flag ones that are registered and live.")
@@ -78,8 +85,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
             for scheme in ("https", "http"):
                 resp = client.get(f"{scheme}://{cand}/")
                 if resp.ok:
-                    m = re.search(r"<title[^>]*>(.*?)</title>", resp.text, re.I | re.S)
-                    title = (m.group(1).strip()[:60] if m else f"HTTP {resp.status_code}")
+                    title = _title(resp.text) or f"HTTP {resp.status_code}"
                     break
         return [cand, ", ".join(a[:2]), title or "resolves"]
 
