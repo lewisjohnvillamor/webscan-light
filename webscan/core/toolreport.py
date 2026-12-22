@@ -72,7 +72,8 @@ class ToolReport:
 
     @property
     def sorted_findings(self) -> list[Finding]:
-        return sorted(self.findings, key=lambda f: (-int(f.severity), self.findings.index(f)))
+        """Highest risk first; ties keep their original order."""
+        return sorted(self.findings, key=lambda f: -int(f.severity))
 
     def finish(self, status: str = "Finished") -> ToolReport:
         self.finish_time = datetime.now(timezone.utc)

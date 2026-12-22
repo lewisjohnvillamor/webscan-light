@@ -55,6 +55,7 @@ def screenshot(url: str, out_path: str | Path, timeout: float = 20.0,
         return None
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    out.unlink(missing_ok=True)  # an old image must not pass for a new one
     with tempfile.TemporaryDirectory() as tmpdir:
         command = [
             chrome, "--headless", "--disable-gpu", "--no-sandbox",

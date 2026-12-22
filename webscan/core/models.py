@@ -184,10 +184,7 @@ class ScanResult:
     @property
     def sorted_findings(self) -> list[Finding]:
         """Highest risk first; ties keep the order the checks ran in."""
-        return sorted(
-            self.findings,
-            key=lambda f: (-int(f.severity), self.findings.index(f)),
-        )
+        return sorted(self.findings, key=lambda f: -int(f.severity))
 
     def as_dict(self) -> dict[str, Any]:
         return {

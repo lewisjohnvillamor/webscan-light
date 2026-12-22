@@ -26,7 +26,7 @@
       <span class="sev-{{ name|lower }}">{{ name }} <b>{{ count }}</b></span>
       {% endfor %}
     </div>
-    <div style="color:var(--muted);font-size:13px">{{ job.summary.findings }} findings · {{ job.summary.duration_seconds }}s</div>
+    <div style="color:var(--muted);font-size:13px">{{ job.summary.findings }} finding{{ '' if job.summary.findings == 1 else 's' }} · {{ job.summary.duration_seconds }}s</div>
   </div>
   <div class="actions">
     <a class="btn" href="/report/{{ job.id }}" target="_blank">Open full report ↗</a>

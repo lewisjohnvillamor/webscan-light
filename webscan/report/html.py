@@ -38,9 +38,23 @@ URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
 
 
 def _linkify(value: object) -> Markup:
-    text = str(escape(str(value)))
-    # text is already HTML-escaped above; we only add <a> wrappers to URLs.
-    return Markup(URL_RE.sub(lambda m: f'<a href="{m.group(0)}">{m.group(0)}</a>', text))  # nosec B704
+    # Find URLs in the raw text, then escape each piece: matching after escaping
+    # would pull entities such as &#34; into the link.
+    text, parts, position = str(value), [], 0
+    for match in URL_RE.finditer(text):
+        url = match.group(0).rstrip(".,;:!?")
+        parts += [escape(text[position:match.start()]), _linked(url)]
+        position = match.start() + len(url)
+    parts.append(escape(text[position:]))
+    return Markup("").join(parts)
+
+
+def _linked(value: object) -> Markup:
+    """A link if the value is an http(s) URL, plain text otherwise."""
+    text = str(value)
+    if text.lower().startswith(("http://", "https://")):
+        return Markup('<a href="{0}">{0}</a>').format(text)
+    return escape(text)
 
 
 def _localtime(value: datetime | None) -> str:
@@ -48,7 +62,7 @@ def _localtime(value: datetime | None) -> str:
         return "-"
     local = value.astimezone()
     offset = local.strftime("%z")
-    pretty_offset = f"UTC{offset[:3]}" if offset else "UTC"
+    pretty_offset = f"UTC{offset[:3]}:{offset[3:5]}" if offset else "UTC"
     return f"{local.strftime('%b %d, %Y / %H:%M:%S')} {pretty_offset}"
 
 
@@ -66,6 +80,7 @@ def _environment() -> Environment:
         lstrip_blocks=True,
     )
     env.filters["linkify"] = _linkify
+    env.filters["linked"] = _linked
     env.filters["localtime"] = _localtime
     _ENV = env
     return env

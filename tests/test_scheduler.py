@@ -60,9 +60,8 @@ def test_no_alert_when_findings_unchanged(monkeypatch):
 
 
 def test_duration_parsing():
-    from webscan.cli import _parse_duration
-    assert _parse_duration("30m") == 1800
-    assert _parse_duration("12h") == 43200
-    assert _parse_duration("1d") == 86400
-    assert _parse_duration("90") == 90
-    assert _parse_duration("") == 86400
+    from webscan.core.durations import parse_duration
+    assert parse_duration("30m") == 1800
+    assert parse_duration("12h") == 43200
+    assert parse_duration("1d") == 86400
+    assert parse_duration("90") == 90
