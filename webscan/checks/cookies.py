@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 from webscan.core.context import ScanContext
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
@@ -22,6 +24,20 @@ class Cookie:
 
     def get(self, attribute: str) -> str:
         return self.attributes.get(attribute.lower(), "")
+
+    @property
+    def is_deletion(self) -> bool:
+        """The server is clearing the cookie: already expired when set."""
+        if self.has("max-age"):  # takes precedence over Expires
+            try:
+                return int(self.get("max-age")) <= 0
+            except ValueError:
+                return False
+        try:
+            expires = parsedate_to_datetime(self.get("expires"))
+        except (TypeError, ValueError):
+            return False
+        return expires.replace(tzinfo=expires.tzinfo or timezone.utc) < datetime.now(timezone.utc)
 
 
 def _parse_cookie(raw: str, source_url: str) -> Cookie | None:
@@ -49,12 +65,16 @@ def collect_cookies(context: ScanContext) -> list[Cookie]:
 
 def _collect(context: ScanContext) -> list[Cookie]:
     cookies: list[Cookie] = []
-    seen: set[str] = set()
+    # The same cookie can be set safely on one page and without its flags on another.
+    seen: set[tuple] = set()
     for page in context.crawl.pages:
         for raw in page.response.cookies:
             cookie = _parse_cookie(raw, page.url)
-            if cookie and cookie.name not in seen:
-                seen.add(cookie.name)
+            if not cookie or cookie.is_deletion:
+                continue
+            key = (cookie.name, cookie.has("httponly"), cookie.has("secure"), cookie.get("domain").lower())
+            if key not in seen:
+                seen.add(key)
                 cookies.append(cookie)
     return cookies
 
@@ -145,7 +165,7 @@ def cookie_domain(context: ScanContext) -> list[Finding]:
     rows: list[list[str]] = []
     host = context.hostname
     for cookie in collect_cookies(context):
-        domain = cookie.get("domain").lstrip(".")
+        domain = cookie.get("domain").lstrip(".").lower()
         if not domain or domain == host:
             continue
         # A cookie scoped to a parent domain is shared with every sibling subdomain.

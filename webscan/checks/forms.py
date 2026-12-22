@@ -189,7 +189,7 @@ def api_endpoints(context: ScanContext) -> list[Finding]:
                 candidates.add(url)
         # Endpoints referenced from inline script bodies.
         for match in re.findall(r"[\"'](/(?:api|graphql|wp-json)/[A-Za-z0-9_\-/.]{1,80})[\"']",
-                                page.response.text):
+                                page.body):
             candidates.add(context.url_for(match))
     if not candidates:
         return []

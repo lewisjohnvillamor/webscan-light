@@ -15,7 +15,9 @@ def untrusted_certificate(context: ScanContext) -> list[Finding]:
     tls = context.tls
     if not tls.get("enabled"):
         return []
-    if tls.get("trusted") and not tls.get("expired"):
+    if tls.get("trusted") is None:  # no certificate was judged, e.g. connection refused
+        return []
+    if tls["trusted"] and not tls.get("expired"):
         return []
 
     reason = tls.get("error") or ""
@@ -92,8 +94,12 @@ def secure_communication(context: ScanContext) -> list[Finding]:
         )
         return findings
 
-    # HTTPS target: verify the plain-HTTP version redirects to HTTPS.
-    http_url = urlunparse(("http",) + tuple(parsed)[1:])
+    # HTTPS target: verify the plain-HTTP version redirects to HTTPS. On a custom
+    # port there is none: plain HTTP would just hit the TLS listener.
+    if parsed.port not in (None, 443):
+        return findings
+    http_url = urlunparse(("http", parsed.hostname if ":" not in (parsed.hostname or "")
+                           else f"[{parsed.hostname}]", *tuple(parsed)[2:]))
     response = context.client.get(http_url, allow_redirects=False, cache=True)
     if not response.ok:
         return findings
@@ -136,6 +142,10 @@ def secure_communication(context: ScanContext) -> list[Finding]:
     return findings
 
 
+# Other <link>s (canonical, profile, alternate…) are references, not downloads.
+LOADED_LINK_RELS = {"stylesheet", "icon", "preload", "modulepreload", "manifest"}
+
+
 @check("mixed_content", "Scanned for mixed content between HTTP and HTTPS", order=52)
 def mixed_content(context: ScanContext) -> list[Finding]:
     if not context.is_https:
@@ -145,7 +155,10 @@ def mixed_content(context: ScanContext) -> list[Finding]:
         if not page.soup:
             continue
         for element in page.soup.find_all(["script", "img", "iframe", "link", "audio", "video", "source"]):
-            url = element.get("src") or element.get("href") or ""
+            if element.name == "link" and not LOADED_LINK_RELS & {
+                    rel.lower() for rel in element.get_attribute_list("rel") if rel}:
+                continue
+            url = (element.get("src") or element.get("href") or "").strip()
             if url.lower().startswith("http://"):
                 rows.append([page.url, element.name, url])
     if not rows:
@@ -189,7 +202,10 @@ def cross_domain_inclusion(context: ScanContext) -> list[Finding]:
             continue
         for script in page.soup.find_all("script", src=True):
             src = script["src"].strip()
-            host = urlparse(src if "//" in src else "").hostname
+            try:
+                host = urlparse(src if "//" in src else "").hostname
+            except ValueError:  # malformed, e.g. "http://[bad/x.js"
+                continue
             if not host or host == context.hostname or src in seen:
                 continue
             seen.add(src)
