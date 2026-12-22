@@ -49,7 +49,7 @@ def find_chrome() -> str | None:
     # Playwright's bundled builds, wherever they were installed.
     browsers_root = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "/opt/pw-browsers"))
     if browsers_root.is_dir():
-        for candidate in sorted(browsers_root.glob("chromium*/chrome-linux/chrome")):
+        for candidate in sorted(browsers_root.glob("chromium*/chrome-linux*/chrome")):
             return str(candidate)
     return None
 
@@ -74,6 +74,8 @@ def html_to_pdf(markup: str, path: str | Path) -> Path:
 
     with tempfile.TemporaryDirectory() as tmpdir:
         source = Path(tmpdir) / "report.html"
+        # Rendered here first, so a file already at ``path`` cannot pass for the result.
+        rendered = Path(tmpdir) / "report.pdf"
         source.write_text(markup, encoding="utf-8")
         command = [
             chrome,
@@ -84,16 +86,23 @@ def html_to_pdf(markup: str, path: str | Path) -> Path:
             "--run-all-compositor-stages-before-draw",
             "--virtual-time-budget=5000",
             f"--user-data-dir={tmpdir}/profile",
-            f"--print-to-pdf={output}",
+            f"--print-to-pdf={rendered}",
             source.as_uri(),
         ]
-        process = subprocess.run(command, capture_output=True, text=True, timeout=120)  # nosec B603: fixed argv, no shell
+        try:
+            process = subprocess.run(  # nosec B603: fixed argv, no shell
+                command, capture_output=True, text=True, errors="replace", timeout=120)
+        except subprocess.TimeoutExpired as exc:
+            raise PdfUnavailable("Chromium timed out while producing the PDF.") from exc
+        except OSError as exc:
+            raise PdfUnavailable(f"Chromium could not be started: {exc}") from exc
 
-    if not output.exists() or output.stat().st_size == 0:
-        raise PdfUnavailable(
-            f"Chromium failed to produce a PDF (exit {process.returncode}).\n"
-            f"{(process.stderr or '').strip()[:600]}"
-        )
+        if not rendered.exists() or rendered.stat().st_size == 0:
+            raise PdfUnavailable(
+                f"Chromium failed to produce a PDF (exit {process.returncode}).\n"
+                f"{(process.stderr or '').strip()[:600]}"
+            )
+        shutil.copyfile(rendered, output)
     return output
 
 

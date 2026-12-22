@@ -31,8 +31,8 @@ def test_csv_export_has_header_and_rows():
     ]
     out = csvout.render_csv(r)
     lines = out.strip().splitlines()
-    assert lines[0].startswith("target,https://example.com/")
-    assert "severity,confidence,title" in lines[1]
+    assert lines[0].startswith("target,severity,confidence,title")
+    assert all(ln.startswith("https://example.com/,") for ln in lines[1:])
     assert any("Weak cipher" in ln and "CVE-2021-1" in ln and "9.8" in ln for ln in lines)
     assert any("Missing header" in ln and "Add the header." in ln for ln in lines)
 

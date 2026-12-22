@@ -14,7 +14,7 @@
     <h1>Website Vulnerability Scanner Report</h1>
     <span class="spacer"></span>
     <span class="scan-type-pill">{{ result.scan_type }} scan</span>
-    <div class="sub">Target: <a href="{{ result.target }}">{{ result.target }}</a></div>
+    <div class="sub">Target: {{ result.target|linked }}</div>
   </header>
 
   {% if scanner_note %}<div class="notice">{{ scanner_note }}</div>{% endif %}
@@ -23,12 +23,16 @@
   <section class="block hero">
     <div class="card risk-card" style="--risk-color:var({{ severity_vars[risk] }})">
       <div class="eyebrow">Overall risk level</div>
-      <div class="risk-word">{{ risk }}</div>
+      <div class="risk-word">{{ 'Unknown' if result.status == 'Failed' else risk }}</div>
       <div class="risk-meta">
+        {% if result.status == 'Failed' %}
+        <b>Scan failed</b> — the target was not assessed
+        {% else %}
         Security grade <b style="color:var(--risk-color)">{{ charts.grade }}</b> ({{ charts.grade_score }}/100)<br>
         <b>{{ charts.total_findings }}</b> finding{{ '' if charts.total_findings == 1 else 's' }}
         · <b>{{ charts.confirmed }}</b> confirmed
         · <b>{{ result.tests_performed|length }}</b> tests
+        {% endif %}
       </div>
     </div>
     <div class="card gauges-card">
@@ -72,10 +76,12 @@
   {% endif %}
 
   <h2 class="section">Findings</h2>
-  {% if not result.findings %}
+  {% if result.status == 'Failed' %}
+    <div class="empty-state">The scan failed before any test could run. See the scan notes below.</div>
+  {% elif not result.findings %}
     <div class="empty-state">No issues were identified by the {{ result.tests_performed|length }} tests that were run.</div>
   {% else %}
-  <p class="section-hint">{{ charts.total_findings }} findings, highest severity first.</p>
+  <p class="section-hint">{{ charts.total_findings }} finding{{ '' if charts.total_findings == 1 else 's' }}, highest severity first.</p>
   {% endif %}
 
   {% for finding in result.sorted_findings %}
@@ -113,7 +119,7 @@
           {% endif %}
           {% if finding.references %}
           <div class="field-label">References</div>
-          <ul>{% for reference in finding.references %}<li><a href="{{ reference }}">{{ reference }}</a></li>{% endfor %}</ul>
+          <ul>{% for reference in finding.references %}<li>{{ reference|linked }}</li>{% endfor %}</ul>
           {% endif %}
           {% if finding.classification.as_rows() %}
           <div class="field-label">Classification</div>

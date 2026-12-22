@@ -36,7 +36,7 @@
       </div>
       <div class="field">
         <label for="every">Every</label>
-        <input type="text" id="every" name="every" value="1d" placeholder="1d, 12h, 30m">
+        <input type="text" id="every" name="every" value="1d" placeholder="1w, 1d, 12h, 30m">
       </div>
     </div>
     <div class="checks"><label><input type="checkbox" name="authorized" value="true"> I am authorised (required for active tools)</label></div>
@@ -53,7 +53,7 @@
       <tr>
         <td>{{ s.tool_name }}</td>
         <td>{{ s.target }}</td>
-        <td style="font-family:var(--mono);font-size:12px">{{ (s.interval_seconds // 3600) }}h{{ ((s.interval_seconds % 3600)//60) if (s.interval_seconds % 3600) else '' }}{{ 'm' if (s.interval_seconds % 3600) else '' }}</td>
+        <td style="font-family:var(--mono);font-size:12px">{{ s.interval_seconds|duration if 'duration' is filter else s.interval_seconds ~ 's' }}</td>
         <td style="font-family:var(--mono);font-size:12px;color:var(--muted)">{{ (s.last_run or '—')[:16]|replace("T"," ") }}</td>
         <td style="font-family:var(--mono);font-size:12px;color:var(--muted)">{{ (s.next_run or '—')[:16]|replace("T"," ") }}</td>
         <td style="white-space:nowrap">

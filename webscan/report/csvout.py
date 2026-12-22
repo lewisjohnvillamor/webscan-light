@@ -8,7 +8,7 @@ from __future__ import annotations
 import csv
 import io
 
-COLUMNS = ["severity", "confidence", "title", "port", "cve", "cwe", "cvss_v3",
+COLUMNS = ["target", "severity", "confidence", "title", "port", "cve", "cwe", "cvss_v3",
            "epss_score", "cisa_kev", "recommendation", "references"]
 
 
@@ -30,12 +30,12 @@ def render_csv_data(data: dict) -> str:
     """Render from a report's JSON form, as kept for stored scans."""
     buf = io.StringIO()
     writer = csv.writer(buf, quoting=csv.QUOTE_MINIMAL, lineterminator="\n")
-    writer.writerow(["target", _cell(data.get("target"))])
     writer.writerow(COLUMNS)
     for f in data.get("findings", []):
         c = f.get("classification") or {}
         cisa = c.get("cisa_kev")
         writer.writerow([_cell(value) for value in (
+            data.get("target"),
             f.get("severity"),
             f.get("confidence"),
             f.get("title"),
