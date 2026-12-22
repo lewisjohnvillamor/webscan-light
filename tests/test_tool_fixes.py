@@ -292,7 +292,7 @@ def test_fuzzer_ignores_catch_all_answers(site, answer):
 
 
 def test_fuzzer_reports_a_file_as_long_as_the_error_page(site):
-    url = site(lambda m, p, q, h: "DB_PASSWORD=Kx9vQ2hunterZ" if p == "/.env" else "<h1>Page not found</h1>")
+    url = site(lambda m, p, q, h: f"DB_PASSWORD={SECRET}" if p == "/.env" else "<h1>Page not found</h1>")
     assert titles(urlfuzzer.run(url, OPTS)) == ["Sensitive path exposed: /.env (200)"]
 
 
