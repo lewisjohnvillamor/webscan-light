@@ -435,10 +435,3 @@ def test_sorted_findings_is_stable():
 
 
 # ---- web templates -------------------------------------------------------
-def test_schedules_page_shows_a_readable_interval():
-    from webscan.web.app import templates
-    row = {"id": "a", "tool_name": "T", "target": "t", "interval_seconds": 5400}
-    for filters, expected in (({"duration": format_duration}, "1h30m"), ({}, "5400s")):
-        env = templates.env.overlay()
-        env.filters = {name: f for name, f in env.filters.items() if name != "duration"} | filters
-        assert f">{expected}</td>" in env.get_template("schedules.html").render(schedules=[row], cards=[])

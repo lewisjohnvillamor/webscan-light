@@ -52,7 +52,7 @@ def test_tool_form_renders(client):
 
 
 def test_website_scan_flow(client, server):
-    resp = client.post("/tool/website", data={"target": server, "max_items": 4, "timeout": 8},
+    resp = client.post("/tool/website", data={"target": server, "max_items": 4, "timeout": 8, "offline": "true"},
                        follow_redirects=False)
     assert resp.status_code == 303
     job_id = resp.headers["location"].rsplit("/", 1)[-1]

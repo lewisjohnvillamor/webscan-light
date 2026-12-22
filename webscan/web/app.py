@@ -39,6 +39,7 @@ from starlette.templating import Jinja2Templates
 from webscan import __version__
 from webscan.core import database, history, notify, render, scope
 from webscan.core import scheduler as scheduler_mod
+from webscan.core.durations import format_duration, parse_duration
 from webscan.core.engine import ScanOptions
 from webscan.core.http import normalize_target
 from webscan.core.registry import load_checks
@@ -63,6 +64,7 @@ MAX_ITEMS = 5000
 
 BASE_DIR = Path(__file__).parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+templates.env.filters["duration"] = format_duration
 
 jobs = JobStore()
 logger = LoggerStore()
@@ -457,16 +459,6 @@ def _tool_error(request: Request, tool_id: str, message: str, status_code: int =
     return _tool_page(request, card, message, status_code)
 
 
-def _parse_duration(text: str) -> int:
-    text = (text or "").strip().lower()
-    units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-    if text and text[-1] in units and text[:-1].replace(".", "", 1).isdigit():
-        return max(60, int(float(text[:-1]) * units[text[-1]]))
-    if text.isdigit():
-        return max(60, int(text))
-    return 86400  # default daily
-
-
 async def schedules_page(request: Request):
     rows = scheduler_mod.database.list_schedules()
     return templates.TemplateResponse(request, "schedules.html", {
@@ -487,11 +479,14 @@ async def schedule_add(request: Request):
     if spec and spec.active and not authorized:
         raise HTTPException(status_code=400, detail=f"{tool_id} is an active tool; confirm you are "
                             "authorised to test the target")
+    try:
+        every = parse_duration(_text(form, "every") or "1d")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     reason = await _out_of_scope(target)
     if reason:
         raise HTTPException(status_code=400, detail=f"blocked: {reason}")
-    scheduler_mod.add_schedule(tool_id, target, _parse_duration(_text(form, "every") or "1d"),
-                               {"authorized": authorized})
+    scheduler_mod.add_schedule(tool_id, target, every, {"authorized": authorized})
     return RedirectResponse(url="/schedules", status_code=303)
 
 

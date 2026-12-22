@@ -166,8 +166,8 @@ def test_failed_run_does_not_become_the_baseline(monkeypatch):
     results = [_report(["A"]), _report([], "Failed"), _report(["A"])]
     monkeypatch.setattr(scheduler, "_run_one", lambda *a: results.pop(0))
     sched = scheduler.add_schedule("ssl", "example.com", 60)
-    for _ in range(3):
-        assert scheduler.run_schedule(database.get_schedule(sched["id"]))
+    ran = [scheduler.run_schedule(database.get_schedule(sched["id"])) for _ in range(3)]
+    assert ran == [True, False, True]
     assert alerts == []
 
 

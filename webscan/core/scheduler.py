@@ -101,8 +101,11 @@ def run_schedule(sched: dict, now: datetime | None = None) -> bool:
                 log.warning("schedule %s skipped: %s", sched["id"], reason)
                 return False
         result = _run_one(sched["tool_id"], sched["target"], json.loads(sched["options"] or "{}"))
+        if result.status in ("Failed", "Blocked"):
+            log.warning("schedule %s: %s", sched["id"], "; ".join(result.errors) or result.status)
+            return False
         scan_id = history.record(result)
-        # Only a completed scan is a baseline: comparing against a failed one
+        # Only a completed scan is a baseline: comparing against a partial one
         # would report every existing finding as new on the next good run.
         if result.status == "Finished":
             _diff_and_alert(sched, scan_id, result)

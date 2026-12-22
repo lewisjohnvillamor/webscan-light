@@ -53,7 +53,7 @@
       <tr>
         <td>{{ s.tool_name }}</td>
         <td>{{ s.target }}</td>
-        <td style="font-family:var(--mono);font-size:12px">{{ s.interval_seconds|duration if 'duration' is filter else s.interval_seconds ~ 's' }}</td>
+        <td style="font-family:var(--mono);font-size:12px">{{ s.interval_seconds|duration }}</td>
         <td style="font-family:var(--mono);font-size:12px;color:var(--muted)">{{ (s.last_run or '—')[:16]|replace("T"," ") }}</td>
         <td style="font-family:var(--mono);font-size:12px;color:var(--muted)">{{ (s.next_run or '—')[:16]|replace("T"," ") }}</td>
         <td style="white-space:nowrap">

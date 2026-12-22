@@ -148,6 +148,13 @@ def test_filesystem_tools_cannot_be_scheduled_or_started(client, tmp_path, tool)
         JobStore().start_tool(tool, str(tmp_path), None)
 
 
+@pytest.mark.parametrize("every,status", [("2w", 303), ("soon", 400), ("-5", 400)])
+def test_schedule_interval_is_validated(client, every, status):
+    data = {"tool_id": "ssl", "target": "example.com", "every": every}
+    assert client.post("/schedules", data=data).status_code == status
+    assert ("14d" in client.get("/schedules").text) is (status == 303)
+
+
 def test_active_tool_needs_consent_to_be_scheduled(client):
     data = {"tool_id": "ports", "target": "example.com"}
     assert client.post("/schedules", data=data).status_code == 400

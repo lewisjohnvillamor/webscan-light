@@ -128,7 +128,7 @@ webscan run asm example.com             # attack-surface inventory
 
 Website scans also get a **security grade (A-F)** with a shareable SVG badge
 (`/report/<id>/badge.svg`) and a **compliance mapping** view
-(`/report/<id>/compliance`) that ties findings to OWASP Top 10, PCI-DSS and ASVS.
+(`/report/<id>/compliance`) that ties findings to OWASP Top 10, PCI-DSS v3.2.1 and ASVS 4.0.
 
 **Active tools send requests to the target.** `ports`, `network`, `vhosts`,
 `urlfuzzer`, `api`, `webmisc`, `cloud`, `xss`, `sqli`, `ssti`, `cmdi`, `lfi`,
@@ -234,7 +234,7 @@ Useful options:
 | Option | Purpose |
 | --- | --- |
 | `--max-pages N`, `--max-depth N` | Crawl budget (default 15 pages, depth 2) |
-| `--only IDS`, `--skip IDS` | Run or exclude specific tests by id |
+| `--only IDS`, `--skip IDS` | Run or exclude specific tests by id (an unknown id is an error) |
 | `--min-cvss N` | Drop CVEs below a CVSS score |
 | `--offline` | Use only cached CVE/EPSS/KEV data; no outbound API calls |
 | `-H 'Cookie: session=…'` | Extra request headers, e.g. to scan behind a login |
@@ -243,7 +243,8 @@ Useful options:
 | `--include-exchanges` | Embed raw request/response pairs in HTML and PDF |
 | `--fail-on high` | Exit 2 when a finding at or above that severity exists — for CI |
 
-Exit codes: `0` clean, `1` scan error, `2` `--fail-on` threshold met.
+Exit codes: `0` clean, `1` scan error, bad input, unwritable output, or (with
+`--fail-on`) a tool that was blocked from running, `2` `--fail-on` threshold met.
 
 ## Web UI
 
@@ -372,6 +373,7 @@ appears versus the previous run.
 ```bash
 webscan schedule website https://example.com --every 1d
 webscan schedule ssl example.com --every 12h
+webscan schedule ssl example.com --every 1h30m   # s, m, h, d or w
 webscan schedules                       # list
 webscan scheduler                       # run the loop headless (no UI)
 ```
