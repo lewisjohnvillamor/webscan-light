@@ -3,38 +3,36 @@ from __future__ import annotations
 
 import concurrent.futures
 
-import requests
-
+from webscan.core.http import HttpClient
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
 from webscan.core.toolreport import Section, ToolReport
 
 from .base import ToolOptions, tool
-from .dnsutil import resolve
+from .dnsutil import lookup, resolve
 from .subdomains import _crtsh, _root_domain
 from .wordlists import SUBDOMAINS, TAKEOVER_SIGNATURES, load_words
 
 
-def _check(name: str, timeout: float) -> dict | None:
+def _check(name: str, timeout: float, client: HttpClient) -> dict | None:
     cnames = resolve(name, "CNAME", timeout)
     if not cnames:
         return None
-    cname = cnames[0].rstrip(".")
+    cname = cnames[0].rstrip(".").lower()
     for service, markers, fingerprints in TAKEOVER_SIGNATURES:
-        if not any(marker in cname for marker in markers):
+        if not any(cname == marker or cname.endswith(f".{marker}") for marker in markers):
             continue
-        a = resolve(name, "A", timeout)
+        if service == "Amazon S3" and ".s3" not in cname:
+            continue  # load balancers, databases, ... whose names cannot be claimed
+        # A CNAME to the service with no address is itself a strong dangling signal,
+        # but only when the lookups succeeded (None means they did not).
+        dangling = lookup(name, "A", timeout) == () and lookup(name, "AAAA", timeout) == ()
         body = ""
-        for scheme in ("https", "http"):
-            try:
-                resp = requests.get(f"{scheme}://{name}/", timeout=timeout,
-                                    headers={"User-Agent": "webscan-light"}, allow_redirects=True)
+        for scheme in () if dangling else ("https", "http"):
+            resp = client.get(f"{scheme}://{name}/")
+            if resp.ok:
                 body = resp.text[:6000]
                 break
-            except requests.RequestException:
-                continue
         vulnerable = any(fp.lower() in body.lower() for fp in fingerprints)
-        # A CNAME to the service with no A record is itself a strong dangling signal.
-        dangling = not a
         if vulnerable or dangling:
             return {
                 "name": name, "cname": cname, "service": service,
@@ -59,9 +57,10 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     for word in load_words(SUBDOMAINS, options.wordlist):
         candidates.add(f"{word}.{domain}")
 
+    client = HttpClient(timeout=options.timeout, user_agent="webscan-light", max_bytes=200_000)
     rows: list[list[str]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(20, options.workers)) as pool:
-        results = pool.map(lambda n: _check(n, options.timeout), sorted(candidates))
+        results = pool.map(lambda n: _check(n, options.timeout, client), sorted(candidates))
         for result in results:
             if not result:
                 continue

@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import concurrent.futures
 
-import requests
-
+from webscan.core.http import HttpClient
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
 from webscan.core.toolreport import Section, ToolReport
 
 from .base import ToolOptions, tool
-from .subdomains import _root_domain
+from .subdomains import _root_domain, registrable_domain
 
 PROVIDERS = [
     ("Amazon S3", "https://{n}.s3.amazonaws.com/", ("<ListBucketResult", "<Contents>")),
@@ -33,25 +32,27 @@ def _candidates(domain: str) -> list[str]:
       target_hint="domain (e.g. example.com)", active=True,
       description="Guess S3/GCS/Azure bucket names from the domain and flag public ones.")
 def run(target: str, options: ToolOptions) -> ToolReport:
-    domain = _root_domain(target)
+    domain = registrable_domain(_root_domain(target))
     report = ToolReport(tool="cloud", tool_name="Cloud Storage Exposure", target=domain)
     report.params = [("Domain", domain)]
     names = _candidates(domain)
+    client = HttpClient(timeout=options.timeout, user_agent="webscan-light", max_bytes=1_000_000)
     rows: list[list[str]] = []
 
     def probe(args):
         provider, template, markers, name = args
         url = template.format(n=name)
-        try:
-            resp = requests.get(url, timeout=options.timeout, headers={"User-Agent": "webscan-light"})
-        except requests.RequestException:
+        resp = client.get(url)
+        if not resp.ok:
             return None
         exists = resp.status_code in (200, 403)
         public = resp.status_code == 200 and any(m in resp.text for m in markers)
         if not exists:
             return None
         return [provider, name, str(resp.status_code),
-                "PUBLIC — listing readable" if public else "exists (access denied)", url, public]
+                "PUBLIC — listing readable" if public
+                else "exists (access denied)" if resp.status_code == 403 else "exists (no listing)",
+                url, public]
 
     jobs = [(p, t, m, n) for (p, t, m) in PROVIDERS for n in names]
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(10, options.workers)) as pool:

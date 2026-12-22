@@ -6,10 +6,34 @@ ToolReport. Tools register metadata so the CLI and web UI can list them.
 from __future__ import annotations
 
 import functools
+import ipaddress
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 from webscan.core.toolreport import ToolReport
+
+
+def split_target(target: str) -> tuple[str, int | None]:
+    """(host, explicit port) of a URL, host[:port][/path] or IP literal; ValueError on a bad port."""
+    target = target.strip()
+    try:
+        return str(ipaddress.ip_address(target.strip("[]"))), None  # a bare IPv6 address is all colons
+    except ValueError:
+        pass
+    parsed = urlparse(target if "://" in target else "//" + target)
+    return (parsed.hostname or "").rstrip("."), parsed.port
+
+
+def target_host(target: str) -> str:
+    try:
+        return split_target(target)[0]
+    except ValueError:
+        try:
+            return (urlparse(target if "://" in target else "//" + target).hostname or "").rstrip(".")
+        except ValueError:
+            return ""
+
 
 ToolFunc = Callable[[str, "ToolOptions"], ToolReport]
 

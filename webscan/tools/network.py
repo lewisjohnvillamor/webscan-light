@@ -9,10 +9,11 @@ import socket
 from webscan.core.models import Confidence, Finding, Table
 from webscan.core.toolreport import Section, ToolReport
 
-from .base import ToolOptions, tool
-from .ports import RISKY_EXPOSED, SERVICE_NAMES, parse_ports
+from .base import ToolOptions, target_host, tool
+from .ports import RISKY_EXPOSED, SERVICE_NAMES, parse_ports, ports_error
 
 DISCOVERY_PORTS = [80, 443, 22, 3389, 445, 8080, 21, 25, 3306]
+MAX_EXTRA_DISCOVERY = 64
 
 
 def _hosts(target: str, limit: int) -> list[str]:
@@ -31,20 +32,19 @@ def _hosts(target: str, limit: int) -> list[str]:
         return [str(ipaddress.ip_address(target))]
     except ValueError:
         try:
-            return [socket.gethostbyname(target)]
-        except OSError:
+            return [socket.gethostbyname(target_host(target))]
+        except (OSError, UnicodeError):
             return []
 
 
-def _alive(host: str, timeout: float) -> tuple[str, list[int]]:
-    found = []
-    for port in DISCOVERY_PORTS:
+def _alive(host: str, ports: list[int], timeout: float) -> bool:
+    for port in ports:
         try:
             with socket.create_connection((host, port), timeout=min(timeout, 2.0)):
-                found.append(port)
+                return True
         except OSError:
             continue
-    return host, found
+    return False
 
 
 @tool(id="network", name="Network Scanner", category="Recon", glyph="🖧", order=35,
@@ -52,8 +52,16 @@ def _alive(host: str, timeout: float) -> tuple[str, list[int]]:
       description="Discover live hosts across a network range and sweep their common ports.")
 def run(target: str, options: ToolOptions) -> ToolReport:
     report = ToolReport(tool="network", tool_name="Network Scanner", target=target)
+    error = ports_error(options.ports)
+    if error:
+        report.errors.append(error)
+        return report.finish("Failed")
     limit = options.max_items or 256
-    hosts = _hosts(target, limit)
+    hosts = _hosts(target, limit + 1)
+    if len(hosts) > limit:
+        hosts = hosts[:limit]
+        report.errors.append(f"The target is larger than the {limit}-host limit: only {hosts[0]} to {hosts[-1]} "
+                             "were scanned. Raise the item limit or scan the rest separately.")
     if not hosts:
         report.errors.append(f"Could not interpret '{target}' as an IP, host, CIDR or range.")
         return report.finish("Failed")
@@ -62,11 +70,12 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     ports = parse_ports(options.ports) if options.ports else DISCOVERY_PORTS
     timeout = min(options.timeout, 3.0)
 
-    alive: list[str] = []
+    # A host may have only the requested ports open. A long list would make probing
+    # every dead address too slow, so then discovery sticks to the common ports.
+    discovery = list(dict.fromkeys(DISCOVERY_PORTS + (ports if len(ports) <= MAX_EXTRA_DISCOVERY else [])))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(30, options.workers)) as pool:
-        for host, found in pool.map(lambda h: _alive(h, timeout), hosts):
-            if found:
-                alive.append(host)
+        answered = list(pool.map(lambda h: _alive(h, discovery, timeout), hosts))
+    alive = [host for host, up in zip(hosts, answered, strict=True) if up]
 
     rows: list[list[str]] = []
 
@@ -81,7 +90,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
         return host_rows
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(20, options.workers)) as pool:
-        for host_rows in pool.map(sweep, alive):
+        for host_rows in pool.map(sweep, hosts if len(hosts) == 1 else alive):
             rows.extend(host_rows)
             for _, port_str, _service in host_rows:
                 port = int(port_str)
@@ -97,6 +106,8 @@ def run(target: str, options: ToolOptions) -> ToolReport:
                         recommendation="Firewall the port to trusted sources and require authentication.",
                     ))
 
+    if rows and not alive:
+        alive = hosts  # a single host is swept even when discovery missed it
     report.sections.append(Section(
         title=f"Live hosts ({len(alive)})",
         intro="No live hosts responded on the discovery ports." if not alive else "",

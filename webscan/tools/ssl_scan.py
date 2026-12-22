@@ -4,12 +4,11 @@ from __future__ import annotations
 import socket
 import ssl
 from datetime import datetime, timezone
-from urllib.parse import urlparse
 
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
 from webscan.core.toolreport import Section, ToolReport
 
-from .base import ToolOptions, tool
+from .base import ToolOptions, split_target, tool
 
 PROTOCOLS = [
     ("TLSv1.3", getattr(ssl, "TLSVersion", None) and ssl.TLSVersion.TLSv1_3, False),
@@ -18,14 +17,38 @@ PROTOCOLS = [
     ("TLSv1.0", ssl.TLSVersion.TLSv1, True),
 ]
 
+X509_V_FLAG_NO_CHECK_TIME = 0x200000  # OpenSSL flag the ssl module does not name
 WEAK_CIPHER_TOKENS = ("RC4", "3DES", "DES", "MD5", "NULL", "EXPORT", "anon", "CBC")
 
 
 def _host_port(target: str) -> tuple[str, int]:
-    if "://" not in target:
-        target = "https://" + target
-    parsed = urlparse(target)
-    return parsed.hostname or "", parsed.port or 443
+    try:
+        host, port = split_target(target)
+    except ValueError:
+        return "", 443
+    return host, port or 443
+
+
+def _untrusted_cert(host: str, port: int, timeout: float) -> dict:
+    """Describe a certificate that failed validation; {} if it cannot be decoded."""
+    ctx = ssl._create_unverified_context()  # nosec B323: describing an untrusted cert requires no verification
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        with ctx.wrap_socket(sock, server_hostname=host) as tls:
+            der = tls.getpeercert(binary_form=True)
+    if not der:
+        return {}
+    # getpeercert() only decodes a certificate that validated, so trust exactly this
+    # one, ignoring its dates, and connect again.
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.load_verify_locations(cadata=der)
+        ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | X509_V_FLAG_NO_CHECK_TIME
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as tls:
+                return tls.getpeercert() or {}
+    except (OSError, ValueError):
+        return {}
 
 
 def _parse_date(value: str) -> datetime | None:
@@ -42,6 +65,10 @@ def _try_protocol(host: str, port: int, version, timeout: float) -> tuple[bool, 
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     try:
+        if version in (ssl.TLSVersion.TLSv1, ssl.TLSVersion.TLSv1_1):
+            # OpenSSL refuses to offer these at its default level, which would read as
+            # "disabled" on the server. This context only ever makes this probe.
+            ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
         ctx.minimum_version = version
         ctx.maximum_version = version
     except (ValueError, OSError):
@@ -69,7 +96,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     port_label = f"{port}/tcp"
 
     # Certificate (validated first, so we learn whether it is trusted).
-    trusted = True
+    trusted: bool | None = True
     trust_error = ""
     cert = {}
     try:
@@ -80,18 +107,22 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     except ssl.SSLCertVerificationError as exc:
         trusted = False
         trust_error = exc.verify_message or str(exc)
+        try:
+            cert = _untrusted_cert(host, port, options.timeout)
+        except OSError:
+            pass  # the validation failure is still reported
     except (ssl.SSLError, OSError) as exc:
         # Retry without verification so we can still describe the certificate.
         try:
-            uctx = ssl._create_unverified_context()  # nosec B323: describing an untrusted cert requires no verification
-            with socket.create_connection((host, port), timeout=options.timeout) as sock:
-                with uctx.wrap_socket(sock, server_hostname=host) as tls:
-                    cert = tls.getpeercert() or {}
+            cert = _untrusted_cert(host, port, options.timeout)
             trusted = False
             trust_error = str(exc)
         except OSError as exc2:
-            report.errors.append(f"Could not establish a TLS connection: {exc2}")
-            return report.finish("Failed")
+            if not isinstance(exc2, ssl.SSLError) or not any(
+                    _try_protocol(host, port, v, options.timeout)[0] for _label, v, weak in PROTOCOLS if weak):
+                report.errors.append(f"Could not establish a TLS connection: {exc2}")
+                return report.finish("Failed")
+            trusted = None  # only protocols too old for us to read the certificate over
 
     def flatten(name):
         return ", ".join(f"{k}={v}" for rdn in name for k, v in rdn)
@@ -114,7 +145,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
             ("Valid until", not_after or "-"),
             ("Days remaining", str(days_left) if days_left is not None else "-"),
             ("Subject Alternative Names", ", ".join(san) or "-"),
-            ("Trusted by system store", "Yes" if trusted else "No"),
+            ("Trusted by system store", {True: "Yes", False: "No"}.get(trusted, "Unknown")),
         ],
     ))
 
@@ -133,7 +164,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     ))
 
     # ---- Findings ----
-    if not trusted:
+    if trusted is False:
         report.findings.append(Finding(
             test_id="ssl_untrusted", title="Certificate not trusted by the system store",
             severity=Severity.MEDIUM, confidence=Confidence.CONFIRMED, port=port_label,
@@ -154,9 +185,9 @@ def run(target: str, options: ToolOptions) -> ToolReport:
         ))
     elif days_left is not None and days_left < 21:
         report.findings.append(Finding(
-            test_id="ssl_expiring", title=f"Certificate expires soon ({days_left} days)",
+            test_id="ssl_expiring", title="Certificate expires soon",
             severity=Severity.LOW, confidence=Confidence.CONFIRMED, port=port_label,
-            table=Table(columns=["Host", "Expires"], rows=[[host, not_after]]),
+            table=Table(columns=["Host", "Expires", "Days remaining"], rows=[[host, not_after, str(days_left)]]),
             risk_description="A certificate expiring imminently risks an outage if renewal fails.",
             recommendation="Renew now and automate renewal.",
             classification=Classification(cwe=["CWE-298"]),

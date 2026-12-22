@@ -1,6 +1,7 @@
 """Dependency / SBOM vulnerability scanner (OSV.dev)."""
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
@@ -12,6 +13,25 @@ from .manifests import find_and_parse
 
 _SEV = {"CRITICAL": Severity.CRITICAL, "HIGH": Severity.HIGH, "MODERATE": Severity.MEDIUM,
         "MEDIUM": Severity.MEDIUM, "LOW": Severity.LOW}
+
+
+def _version_key(version: str) -> list[tuple]:
+    """Sortable key: numbers compare as numbers, and 2.0rc1 sorts before 2.0."""
+    parts = re.findall(r"\d+|[a-z]+", version.lower().lstrip("v").split("+")[0])
+    return [(1, int(p)) if p.isdigit() else (0, p) for p in parts] + [(0, "~")]
+
+
+def _upgrade_advice(dep: dict, fixes: list[str]) -> tuple[str, str]:
+    """(version that clears every advisory or "", recommendation) from one fix per advisory."""
+    # A fix no newer than the installed version belongs to another release branch.
+    usable = [f for f in fixes if re.match(r"v?\d+\.", f) and _version_key(f) > _version_key(dep["version"])]
+    if not usable:
+        return "", f"Upgrade {dep['name']} to a fixed release (see the advisories)."
+    best = max(usable, key=_version_key)
+    advice = f"Upgrade {dep['name']} to {best} or later."
+    if len(usable) < len(fixes):
+        advice += f" {len(fixes) - len(usable)} of the advisories list no later fix; check them separately."
+    return best, advice
 
 
 @tool(id="deps", name="Dependency Scanner", category="Vulnerability", glyph="📦", order=56, local_fs=True,
@@ -63,8 +83,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
             worst = max(worst, sev)
             cve_list += [a for a in detail.get("aliases", []) if a.startswith("CVE-")]
             detail_lines.append(f"{vid}: {detail.get('summary','')[:80]}")
-        fixed = next((detail_cache.get(v, {}).get("fixed") for v in ids
-                      if detail_cache.get(v, {}).get("fixed")), "")
+        fixed, advice = _upgrade_advice(dep, [str(detail_cache.get(v, {}).get("fixed") or "") for v in ids])
         vuln_rows.append([f"{dep['name']} {dep['version']}", dep["ecosystem"], str(len(ids)),
                           worst.label, fixed or "-"])
         report.findings.append(Finding(
@@ -76,8 +95,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
             risk_description=f"{dep['name']} {dep['version']} ({dep['ecosystem']}) is affected by "
                              f"{len(ids)} known advisory(ies). Vulnerable dependencies are one of "
                              "the most common routes to compromise.",
-            recommendation=(f"Upgrade {dep['name']} to {fixed} or later." if fixed
-                            else f"Upgrade {dep['name']} to a fixed release (see the advisories)."),
+            recommendation=advice,
             references=[f"https://osv.dev/vulnerability/{ids[0]}"],
             classification=Classification(cwe=["CWE-1104"], cve=sorted(set(cve_list)),
                                           owasp_2021=["A6 - Vulnerable and Outdated Components"],
@@ -90,4 +108,8 @@ def run(target: str, options: ToolOptions) -> ToolReport:
             table=Table(["Package", "Ecosystem", "Advisories", "Max severity", "Fixed in"], vuln_rows)))
     report.stats = [("Dependencies", str(len(deps))), ("Vulnerable", str(len(vuln_rows)))]
     report.errors.extend(osv.errors)
+    unchecked = sum((d["ecosystem"], d["name"], d["version"]) not in hits for d in deps)
+    if unchecked:
+        report.errors.append(f"{unchecked} of {len(deps)} dependencies could not be checked"
+                             + (" (offline, and not in the local cache)." if options.offline else "."))
     return report.finish()

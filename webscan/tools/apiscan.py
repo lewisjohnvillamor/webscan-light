@@ -1,6 +1,7 @@
 """API scanner: find API definitions/endpoints and check for open access."""
 from __future__ import annotations
 
+import json
 import re
 
 from webscan.core.http import HttpClient, normalize_target
@@ -14,7 +15,24 @@ DEFINITION_PATHS = [
     "/v3/api-docs", "/api-docs", "/swagger-ui.html", "/swagger", "/api/swagger.json",
     "/api/openapi.json", "/redoc", "/graphql", "/api/graphql", "/.well-known/openapi.json",
 ]
+GRAPHQL_CONSOLES = ("graphiql", "graphql playground", "graphql-playground", "embeddable-sandbox")
 GRAPHQL_INTROSPECTION = '{"query":"{__schema{queryType{name}}}"}'
+
+
+def _graphql_reply(text: str) -> dict:
+    """The parsed body if it has the shape of a GraphQL response, else {}."""
+    try:
+        reply = json.loads(text)
+    except ValueError:
+        return {}
+    if not isinstance(reply, dict):
+        return {}
+    data, errors = reply.get("data"), reply.get("errors")
+    if isinstance(data, dict) and "__schema" in data:
+        return reply
+    # Other APIs also answer {"errors": [...]}, so look for the shape GraphQL prescribes.
+    refused = isinstance(errors, list) and errors and all(isinstance(e, dict) and "message" in e for e in errors)
+    return {"errors": errors} if refused else {}
 
 
 @tool(id="api", name="API Scanner", category="Vulnerability", glyph="🧩", order=55,
@@ -39,8 +57,8 @@ def run(target: str, options: ToolOptions) -> ToolReport:
             kind = "OpenAPI/Swagger definition"
         elif "swagger-ui" in body.lower() or "redoc" in body.lower():
             kind = "Interactive API documentation"
-        elif path.endswith("graphql"):
-            kind = "GraphQL endpoint"
+        elif path.endswith("graphql") and any(name in body.lower() for name in GRAPHQL_CONSOLES):
+            kind = "Interactive GraphQL console"
         if kind:
             found_rows.append([url, kind, str(resp.status_code)])
             report.findings.append(Finding(
@@ -58,7 +76,10 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     for gql in (f"{base}/graphql", f"{base}/api/graphql"):
         resp = client.request("POST", gql, data=GRAPHQL_INTROSPECTION,
                               headers={"Content-Type": "application/json"})
-        if resp.ok and resp.status_code == 200 and "__schema" in resp.text:
+        reply = _graphql_reply(resp.text) if resp.ok else {}
+        if reply and not (reply.get("data") or {}).get("__schema"):
+            found_rows.append([gql, "GraphQL endpoint (introspection refused)", str(resp.status_code)])
+        elif reply:
             report.findings.append(Finding(
                 test_id="graphql_introspection", title="GraphQL introspection enabled",
                 severity=Severity.MEDIUM, confidence=Confidence.CONFIRMED,

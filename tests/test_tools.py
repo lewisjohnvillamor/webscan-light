@@ -41,8 +41,10 @@ def test_active_tools_refuse_without_authorization():
 
 def test_asm_skips_port_scan_without_authorization(monkeypatch):
     load_tools()
-    from webscan.tools import ports
+    from webscan.tools import dns_email, ports, ssl_scan, subdomains, takeover
     monkeypatch.setattr(ports, "run", lambda *a, **k: pytest.fail("ports ran unauthorized"))
+    for module in (dns_email, ssl_scan, subdomains, takeover):  # these resolve names and connect
+        monkeypatch.setattr(module, "run", lambda target, options: ToolReport("x", "x", target).finish())
     report = get_tool("asm").func("example.invalid", ToolOptions(offline=True, timeout=1))
     modules = next(s for s in report.sections if s.title == "Modules")
     assert ["Ports", "Skipped", "port scanning requires --authorized"] in modules.table.rows

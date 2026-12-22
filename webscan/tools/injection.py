@@ -1,10 +1,12 @@
 """Shared injection-point discovery for the active detectors."""
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from webscan.core.http import HttpClient, same_origin
+from webscan.core.http import HttpClient, Response, same_origin
 from webscan.core.spider import crawl
 
 
@@ -25,6 +27,37 @@ class InjectionPoint:
             return "GET", urlunparse(parsed._replace(query=query)), None
         return "POST", self.url, params
 
+    def send(self, client: HttpClient, value: str) -> Response:
+        method, url, data = self.build(value)
+        return client.request(method, url, data=data, cache=False)
+
+    @property
+    def original(self) -> str:
+        return self.base_params.get(self.param, "1")
+
+
+def confirmed_delay(client: HttpClient, point: InjectionPoint, payload: Callable[[int], str],
+                    long: int, short: int) -> float | None:
+    """The delay in seconds if the response time follows the requested sleep, else None.
+
+    A slow or jittery endpoint also answers late, so the short sleep must cost its own
+    time on top of an ordinary request, and clearly less than the long one.
+    """
+    def timed(value: str) -> tuple[bool, float]:
+        start = time.monotonic()
+        resp = point.send(client, value)
+        return resp.ok, time.monotonic() - start
+
+    ok, slow = timed(payload(long))
+    if not ok or slow < long - 0.5:
+        return None
+    ok_control, control = timed(point.original)
+    ok_short, brief = timed(payload(short))
+    if not (ok_control and ok_short):
+        return None
+    follows = short - 0.5 <= brief - control <= short + 1.5 and slow - brief >= (long - short) / 2
+    return slow if follows else None
+
 
 def discover(client: HttpClient, target: str, max_pages: int, max_depth: int,
              render: bool = False) -> list[InjectionPoint]:
@@ -34,7 +67,7 @@ def discover(client: HttpClient, target: str, max_pages: int, max_depth: int,
     seen: set[tuple] = set()
 
     for page in result.pages:
-        query = dict(parse_qsl(urlparse(page.url).query))
+        query = dict(parse_qsl(urlparse(page.url).query, keep_blank_values=True))
         for name in query:
             key = ("GET", urlparse(page.url).path, name)
             if key not in seen:

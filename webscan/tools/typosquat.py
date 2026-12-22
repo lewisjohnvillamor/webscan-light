@@ -2,15 +2,15 @@
 from __future__ import annotations
 
 import concurrent.futures
+import re
 
-import requests
-
+from webscan.core.http import HttpClient
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
 from webscan.core.toolreport import Section, ToolReport
 
 from .base import ToolOptions, tool
 from .dnsutil import resolve
-from .subdomains import _root_domain
+from .subdomains import _root_domain, registrable_domain
 
 KEYBOARD = {"a": "qsz", "b": "vgn", "c": "xdv", "d": "sfe", "e": "wrd", "g": "fht",
             "i": "uok", "l": "kop", "m": "n", "n": "bm", "o": "ipl", "r": "et",
@@ -43,7 +43,7 @@ def _variants(name: str, tld: str) -> set[str]:
         out.add(name[:i] + "-" + name[i:])
     out.discard(name)
     out.discard("")
-    domains = {f"{v}.{tld}" for v in out if len(v) > 1}
+    domains = {f"{v}.{tld}" for v in out if len(v) > 1 and v == v.strip("-")}
     # TLD swap of the original name
     domains |= {f"{name}.{t}" for t in COMMON_TLDS if t != tld}
     return domains
@@ -53,7 +53,7 @@ def _variants(name: str, tld: str) -> set[str]:
       target_hint="domain (e.g. example.com)",
       description="Generate look-alike domains and flag ones that are registered and live.")
 def run(target: str, options: ToolOptions) -> ToolReport:
-    domain = _root_domain(target)
+    domain = registrable_domain(_root_domain(target))
     if "." not in domain:
         report = ToolReport(tool="typosquat", tool_name="Typosquat Monitor", target=domain)
         report.errors.append("Provide a full domain, e.g. example.com")
@@ -66,6 +66,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     if options.max_items:
         candidates = candidates[: options.max_items]
 
+    client = HttpClient(timeout=min(options.timeout, 6), user_agent="webscan-light", max_bytes=500_000)
     rows: list[list[str]] = []
 
     def check(cand: str):
@@ -75,15 +76,11 @@ def run(target: str, options: ToolOptions) -> ToolReport:
         title = ""
         if not options.offline:
             for scheme in ("https", "http"):
-                try:
-                    resp = requests.get(f"{scheme}://{cand}/", timeout=min(options.timeout, 6),  # nosec B113
-                                        headers={"User-Agent": "webscan-light"}, allow_redirects=True)
-                    import re as _re
-                    m = _re.search(r"<title[^>]*>(.*?)</title>", resp.text, _re.I | _re.S)
+                resp = client.get(f"{scheme}://{cand}/")
+                if resp.ok:
+                    m = re.search(r"<title[^>]*>(.*?)</title>", resp.text, re.I | re.S)
                     title = (m.group(1).strip()[:60] if m else f"HTTP {resp.status_code}")
                     break
-                except requests.RequestException:
-                    continue
         return [cand, ", ".join(a[:2]), title or "resolves"]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(20, options.workers)) as pool:
