@@ -4,12 +4,11 @@ from __future__ import annotations
 import concurrent.futures
 import socket
 import ssl
-from urllib.parse import urlparse
 
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
 from webscan.core.toolreport import Section, ToolReport
 
-from .base import ToolOptions, tool
+from .base import ToolOptions, target_host, tool
 from .dnsutil import resolve
 
 TOP_100 = [
@@ -60,6 +59,17 @@ def parse_ports(spec: str) -> list[int]:
     return sorted(p for p in ports if 0 < p < 65536)
 
 
+def ports_error(spec: str) -> str:
+    """Why ``spec`` cannot be used, or "" when every part of it is understood."""
+    spec = (spec or "").strip().lower()
+    if spec in ("", "top100", "top1000", "all"):
+        return ""
+    bad = [part.strip() for part in spec.split(",") if part.strip() and not parse_ports(part)]
+    if bad:
+        return f"Could not understand the port list: '{', '.join(bad)}'. Use e.g. 80,443,8000-8100."
+    return "" if parse_ports(spec) else "The port list is empty."
+
+
 def _grab_banner(host: str, port: int, timeout: float) -> str:
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:
@@ -102,8 +112,17 @@ def _scan_port(host: str, port: int, timeout: float) -> tuple[int, bool]:
       target_hint="hostname or IP", active=True,
       description="TCP connect scan for open ports, with service and banner fingerprinting.")
 def run(target: str, options: ToolOptions) -> ToolReport:
-    host = urlparse(target if "://" in target else "//" + target, scheme="").hostname or target.strip()
+    host = target_host(target) or target.strip()
     report = ToolReport(tool="ports", tool_name="Port Scanner", target=host)
+    error = ports_error(options.ports)
+    if error:
+        report.errors.append(error)
+        return report.finish("Failed")
+    try:
+        socket.getaddrinfo(host, None)
+    except (OSError, UnicodeError):
+        report.errors.append(f"Could not resolve {host}.")
+        return report.finish("Failed")
     ports = parse_ports(options.ports)
     report.params = [("Host", host), ("Ports scanned", str(len(ports)))]
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from urllib.parse import parse_qsl, urlparse
 
 from webscan.core.context import ScanContext
@@ -10,7 +11,9 @@ from webscan.core.registry import check
 
 from .common import INSECURE_DESIGN_2025, misconfig
 
-EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+# The part from "@" is optional so that a run of characters which turns out not to
+# be an address is consumed once, instead of being retried from each character.
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+(@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})?")
 # Filenames such as sprite@2x.png and versioned packages look like addresses.
 EMAIL_NOISE = re.compile(r"\.(png|jpe?g|gif|svg|webp|css|js|woff2?|ttf)$", re.I)
 
@@ -25,12 +28,16 @@ def _insecure_design(cwe: str = "CWE-200") -> Classification:
     )
 
 
+def _emails(text: str) -> Iterator[str]:
+    return (match.group() for match in EMAIL_RE.finditer(text) if match.group(1))
+
+
 @check("emails", "Scanned for emails", order=70)
 def email_exposure(context: ScanContext) -> list[Finding]:
     rows: list[list[str]] = []
     seen: set[str] = set()
     for page in context.html_pages:
-        for match in EMAIL_RE.findall(page.response.text):
+        for match in _emails(page.body):
             address = match.strip(".")
             if address in seen or EMAIL_NOISE.search(address):
                 continue
@@ -79,11 +86,11 @@ ERROR_PATTERNS = [
     (re.compile(r"(?i)\bPostgreSQL\b.{0,40}\bERROR\b"), "PostgreSQL error message"),
     (re.compile(r"(?i)Microsoft OLE DB Provider for"), "Microsoft OLE DB error"),
     (re.compile(r"(?i)Unclosed quotation mark after the character string"), "MSSQL error message"),
-    (re.compile(r"(?i)\bWarning\b:\s+\w+\(\)"), "PHP warning"),
-    (re.compile(r"(?i)\bFatal error\b:\s"), "PHP fatal error"),
+    (re.compile(r"(?i)\bWarning(?:</b>)?:\s+\w+\("), "PHP warning"),
+    (re.compile(r"(?i)\bFatal error(?:</b>)?:\s"), "PHP fatal error"),
     (re.compile(r"Traceback \(most recent call last\):"), "Python traceback"),
     (re.compile(r"(?i)\bjava\.lang\.\w+Exception\b"), "Java exception"),
-    (re.compile(r"(?i)System\.\w+\.\w+Exception:"), "ASP.NET exception"),
+    (re.compile(r"(?i)\bSystem\.(?:\w+\.){0,6}\w*Exception:"), "ASP.NET exception"),
     (re.compile(r"(?i)\bstack trace\b:"), "Stack trace"),
 ]
 
@@ -93,9 +100,9 @@ def error_messages(context: ScanContext) -> list[Finding]:
     rows: list[list[str]] = []
     for page in context.crawl.pages:
         for pattern, label in ERROR_PATTERNS:
-            match = pattern.search(page.response.text)
+            match = pattern.search(page.body)
             if match:
-                rows.append([page.url, label, _snippet(page.response.text, match)])
+                rows.append([page.url, label, _snippet(page.body, match)])
     if not rows:
         return []
     return [
@@ -127,8 +134,9 @@ DEBUG_PATTERNS = [
     (re.compile(r"(?i)\bvar_dump\s*\("), "PHP var_dump output"),
     (re.compile(r"(?i)\bprint_r\s*\("), "PHP print_r output"),
     (re.compile(r"(?i)\bconsole\.(debug|trace)\s*\("), "Client-side debug logging"),
-    (re.compile(r"(?i)\bdebug\s*[:=]\s*(true|1)\b"), "Debug mode flag enabled"),
-    (re.compile(r"(?i)DEBUG\s*=\s*True"), "Framework debug setting enabled"),
+    # "DEBUG = True" as Python writes it is the framework setting on the next line.
+    (re.compile(r"\b(?!DEBUG\s*=\s*True\b)(?i:debug\s*[:=]\s*(true|1))\b"), "Debug mode flag enabled"),
+    (re.compile(r"\bDEBUG\s*=\s*True\b"), "Framework debug setting enabled"),
     (re.compile(r"(?i)Werkzeug Debugger"), "Werkzeug interactive debugger"),
     (re.compile(r"(?i)Whoops\\Run"), "Whoops error handler"),
 ]
@@ -139,9 +147,9 @@ def debug_messages(context: ScanContext) -> list[Finding]:
     rows: list[list[str]] = []
     for page in context.crawl.pages:
         for pattern, label in DEBUG_PATTERNS:
-            match = pattern.search(page.response.text)
+            match = pattern.search(page.body)
             if match:
-                rows.append([page.url, label, _snippet(page.response.text, match)])
+                rows.append([page.url, label, _snippet(page.body, match)])
     if not rows:
         return []
     return [
@@ -174,11 +182,19 @@ INTERESTING_COMMENT = re.compile(
 )
 
 
+def _comments(text: str) -> Iterator[str]:
+    """HTML comment bodies. A regex would rescan the page from every unclosed "<!--"."""
+    position = 0
+    while (start := text.find("<!--", position)) >= 0 and (end := text.find("-->", start + 4)) >= 0:
+        yield text[start + 4 : end]
+        position = end + 3
+
+
 @check("code_comments", "Scanned for code comments", order=73)
 def code_comments(context: ScanContext) -> list[Finding]:
     rows: list[list[str]] = []
     for page in context.html_pages:
-        for comment in re.findall(r"<!--(.*?)-->", page.response.text, re.S):
+        for comment in _comments(page.body):
             text = " ".join(comment.split())
             if not text or text.startswith("["):  # conditional comments / build markers
                 continue
@@ -217,11 +233,29 @@ SENSITIVE_PATTERNS = [
     (re.compile(r"AIza[0-9A-Za-z_\-]{35}"), "Google API key"),
     (re.compile(r"sk_live_[0-9a-zA-Z]{24,}"), "Stripe live secret key"),
     (re.compile(r"xox[baprs]-[0-9A-Za-z\-]{10,}"), "Slack token"),
-    (re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"), "JSON Web Token"),
     (re.compile(r"(?i)\b(mysql|postgres(?:ql)?|mongodb(?:\+srv)?)://[^\s:@/]+:[^\s:@/]+@"), "Database connection string with credentials"),  # noqa: E501
     (re.compile(r"(?i)\b(?:api[_\-]?key|secret|passwd|password)['\"]?\s*[:=]\s*['\"][^'\"\s]{8,}['\"]"), "Hard-coded credential"),  # noqa: E501
     (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "US Social Security Number pattern"),
 ]
+
+
+DOTTED_TOKEN = re.compile(r"[A-Za-z0-9_\-]+(?:\.[A-Za-z0-9_\-]+)*")
+
+
+def _find_jwt(text: str) -> str | None:
+    """The first header.payload.signature token whose first two parts are base64 JSON ("eyJ").
+
+    Split into parts rather than matched by one regex, which would retry a long
+    unbroken run from every "eyJ" inside it.
+    """
+    for run in DOTTED_TOKEN.finditer(text):
+        parts = run.group().split(".")
+        for header, payload, signature in zip(parts, parts[1:], parts[2:], strict=False):
+            start = header.find("eyJ")
+            if (start >= 0 and len(header) - start >= 13 and payload.startswith("eyJ")
+                    and len(payload) >= 13 and len(signature) >= 10):
+                return f"{header[start:]}.{payload}.{signature}"
+    return None
 
 
 @check("sensitive_data", "Scanned for sensitive data", order=74)
@@ -229,9 +263,12 @@ def sensitive_data(context: ScanContext) -> list[Finding]:
     rows: list[list[str]] = []
     for page in context.crawl.pages:
         for pattern, label in SENSITIVE_PATTERNS:
-            match = pattern.search(page.response.text)
+            match = pattern.search(page.body)
             if match:
                 rows.append([page.url, label, _redact(match.group(0))])
+        token = _find_jwt(page.body)
+        if token:
+            rows.append([page.url, "JSON Web Token", _redact(token)])
     if not rows:
         return []
     return [
@@ -265,11 +302,19 @@ def sensitive_data(context: ScanContext) -> list[Finding]:
     ]
 
 
-PEM_FULL = re.compile(
-    r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----"
-    r"[\s\S]{40,}?-----END (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----"
-)
-PEM_HEADER = re.compile(r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----")
+_PEM_LABEL = r"(?:RSA |DSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----"
+PEM_HEADER = re.compile(r"-----BEGIN " + _PEM_LABEL)
+PEM_FOOTER = re.compile(r"-----END " + _PEM_LABEL)
+
+
+def _has_full_pem(text: str) -> bool:
+    """A key header with a footer at least 40 characters later.
+
+    If any header has one, the first does, so there is no need to scan ahead from
+    each header as a single regex would.
+    """
+    header = PEM_HEADER.search(text)
+    return bool(header and PEM_FOOTER.search(text, header.end() + 40))
 
 
 @check("pem_private_key", "Scanned for PEM-encoded private key material", order=75)
@@ -277,7 +322,7 @@ def pem_private_key(context: ScanContext) -> list[Finding]:
     rows = [
         [page.url, "Complete PEM private key block found in the response body"]
         for page in context.crawl.pages
-        if PEM_FULL.search(page.response.text)
+        if _has_full_pem(page.body)
     ]
     if not rows:
         return []
@@ -317,7 +362,7 @@ def pem_partial_key(context: ScanContext) -> list[Finding]:
     rows = [
         [page.url, "A PEM private key header was found without a complete key block"]
         for page in context.crawl.pages
-        if PEM_HEADER.search(page.response.text) and not PEM_FULL.search(page.response.text)
+        if PEM_HEADER.search(page.body) and not _has_full_pem(page.body)
     ]
     if not rows:
         return []
@@ -352,7 +397,9 @@ def pem_partial_key(context: ScanContext) -> list[Finding]:
 
 PATH_PATTERNS = [
     re.compile(r"[A-Za-z]:\\(?:Users|inetpub|wwwroot|xampp|www)\\[^\s\"'<>]{3,}"),
-    re.compile(r"/(?:var/www|home/\w+|usr/local|opt|srv)/[^\s\"'<>:]{3,}"),
+    # Not part of a URL: neither after a host name nor the start of a link attribute.
+    re.compile(r"""(?<![\w.\-])(?<!href=["'])(?<!src=["'])(?<!action=["'])"""
+               r"""/(?:var/www|home/\w+|usr/local|opt|srv)/[^\s"'<>:]{3,}"""),
     re.compile(r"(?i)in /[^\s\"'<>]+\.(?:php|py|rb|js|java) on line \d+"),
 ]
 
@@ -362,7 +409,7 @@ def path_disclosure(context: ScanContext) -> list[Finding]:
     rows: list[list[str]] = []
     for page in context.crawl.pages:
         for pattern in PATH_PATTERNS:
-            match = pattern.search(page.response.text)
+            match = pattern.search(page.body)
             if match:
                 rows.append([page.url, match.group(0)[:160]])
                 break
@@ -434,6 +481,12 @@ SESSION_PARAM = re.compile(
 )
 
 
+def _url_parameters(url: str) -> list[tuple[str, str]]:
+    """Query parameters plus path parameters (/cart;jsessionid=…, the Java style)."""
+    parsed = urlparse(url)
+    return parse_qsl(parsed.query) + parse_qsl(parsed.params.replace(";", "&"))
+
+
 @check("session_token_in_url", "Scanned for Session Token in URL", order=79)
 def session_token_in_url(context: ScanContext) -> list[Finding]:
     rows: list[list[str]] = []
@@ -441,7 +494,7 @@ def session_token_in_url(context: ScanContext) -> list[Finding]:
     candidates = [page.url for page in context.crawl.pages]
     candidates += [link for page in context.crawl.pages for link in page.links]
     for url in candidates:
-        for name, _value in parse_qsl(urlparse(url).query):
+        for name, _value in _url_parameters(url):
             if SESSION_PARAM.match(name) and url not in seen:
                 seen.add(url)
                 rows.append([url, name, "Session or authentication token passed in the URL"])
@@ -528,9 +581,20 @@ def password_in_url(context: ScanContext) -> list[Finding]:
 
 
 SQL_IN_PARAM = re.compile(
-    r"(?i)\b(select\s+.+\s+from\s+|insert\s+into\s+|update\s+\w+\s+set\s+|"
+    r"(?i)\b(insert\s+into\s+|update\s+\w+\s+set\s+|"
     r"delete\s+from\s+|union\s+(all\s+)?select\b|drop\s+table\s+)"
 )
+
+
+SQL_SELECT = re.compile(r"(?i)\bselect\s")
+SQL_FROM = re.compile(r"(?i)\sfrom\s")
+
+
+def _looks_like_sql(value: str) -> bool:
+    # SELECT … FROM is two searches: as one regex ("select\s+.+\s+from") it takes
+    # cubic time on a long run of spaces. The +1 leaves room for a column list.
+    select = SQL_SELECT.search(value)
+    return bool(select and SQL_FROM.search(value, select.end() + 1)) or bool(SQL_IN_PARAM.search(value))
 
 
 @check("sql_in_parameter", "Scanned for SQL statement in request parameter", order=81)
@@ -541,7 +605,7 @@ def sql_in_parameter(context: ScanContext) -> list[Finding]:
     seen: set[str] = set()
     for url in urls:
         for name, value in parse_qsl(urlparse(url).query):
-            if SQL_IN_PARAM.search(value) and (url, name) not in seen:
+            if _looks_like_sql(value) and (url, name) not in seen:
                 seen.add((url, name))
                 rows.append([url, name, value[:160]])
     if not rows:
@@ -579,17 +643,15 @@ def sql_in_parameter(context: ScanContext) -> list[Finding]:
 @check("password_in_response", "Scanned for password returned in later response", order=82)
 def password_in_response(context: ScanContext) -> list[Finding]:
     pattern = re.compile(
-        r"(?i)[\"']?(password|passwd|pwd|user_password)[\"']?\s*[:=]\s*[\"'][^\"']{4,}[\"']"
+        r"(?i)[\"']?(password|passwd|pwd|user_password)[\"']?\s*[:=]\s*[\"'][^\"'\s]{4,}[\"']"
     )
     rows: list[list[str]] = []
     for page in context.crawl.pages:
-        match = pattern.search(page.response.text)
-        if not match:
-            continue
-        # Empty values and placeholders are how login forms legitimately render.
-        if re.search(r"(?i)[\"'](|null|undefined|\*+|\.\.\.)[\"']\s*$", match.group(0)):
-            continue
-        rows.append([page.url, _redact(match.group(0))])
+        # Placeholders are how login forms legitimately render; a real value may follow them.
+        match = next((m for m in pattern.finditer(page.body)
+                      if not re.search(r"(?i)[\"'](null|undefined|\*+|\.+)[\"']$", m.group(0))), None)
+        if match:
+            rows.append([page.url, _redact(match.group(0))])
     if not rows:
         return []
     return [
@@ -627,7 +689,6 @@ def _snippet(text: str, match: re.Match, width: int = 80) -> str:
     return " ".join(text[start : match.end() + width].split())[:200]
 
 
-def _redact(value: str, keep: int = 6) -> str:
-    if len(value) <= keep * 2:
-        return value
-    return f"{value[:keep]}…{value[-keep:]} ({len(value)} chars)"
+def _redact(value: str, keep: int = 8) -> str:
+    """At most a quarter of the match, from the start: secrets come last ("password=…")."""
+    return f"{value[: min(keep, len(value) // 4)]}… ({len(value)} chars)"

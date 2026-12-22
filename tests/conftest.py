@@ -2,9 +2,23 @@
 from __future__ import annotations
 
 import http.server
+import os
+import tempfile
 import threading
 
-import pytest
+# Before any webscan import: keep test data out of the user's own history and
+# cache, and give each (parallel) test process its own database.
+_STATE = tempfile.TemporaryDirectory(prefix="webscan-tests-")
+os.environ.update({
+    "WEBSCAN_DATA_DIR": os.path.join(_STATE.name, "data"),
+    "WEBSCAN_CACHE_DIR": os.path.join(_STATE.name, "cache"),
+    "WEBSCAN_ALLOWED_HOSTS": "testserver",
+    "WEBSCAN_NO_SCHEDULER": "1",
+})
+for _name in ("WEBSCAN_DB", "WEBSCAN_TOKEN", "WEBSCAN_WEBHOOK_URL"):
+    os.environ.pop(_name, None)
+
+import pytest  # noqa: E402
 
 VULNERABLE_INDEX = """<!DOCTYPE html>
 <html><head>

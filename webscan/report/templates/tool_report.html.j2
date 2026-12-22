@@ -14,7 +14,7 @@
     <h1>{{ report.tool_name }}</h1>
     <span class="spacer"></span>
     <span class="scan-type-pill">{{ report.status }}</span>
-    <div class="sub">Target: <a href="{{ report.target }}">{{ report.target }}</a></div>
+    <div class="sub">Target: {{ report.target|linked }}</div>
   </header>
 
   {% set risk = report.overall_risk.label %}
@@ -47,7 +47,7 @@
 
   {% if report.findings %}
   <h2 class="section">Findings</h2>
-  <p class="section-hint">{{ charts.total_findings }} findings, highest severity first.</p>
+  <p class="section-hint">{{ charts.total_findings }} finding{{ '' if charts.total_findings == 1 else 's' }}, highest severity first.</p>
   {% for finding in report.sorted_findings %}
   <article class="finding" style="--sev-color:var({{ severity_vars[finding.severity.label] }});--sev-bg:var({{ severity_vars[finding.severity.label] }}-bg)">
     <div class="finding-head">
@@ -75,7 +75,7 @@
         <div class="details-body">
           {% if finding.risk_description %}<div class="field-label">Risk description</div><p>{{ finding.risk_description }}</p>{% endif %}
           {% if finding.recommendation %}<div class="field-label">Recommendation</div><p>{{ finding.recommendation }}</p>{% endif %}
-          {% if finding.references %}<div class="field-label">References</div><ul>{% for reference in finding.references %}<li><a href="{{ reference }}">{{ reference }}</a></li>{% endfor %}</ul>{% endif %}
+          {% if finding.references %}<div class="field-label">References</div><ul>{% for reference in finding.references %}<li>{{ reference|linked }}</li>{% endfor %}</ul>{% endif %}
           {% if finding.classification.as_rows() %}<div class="field-label">Classification</div>
           <dl class="classification">{% for label, value in finding.classification.as_rows() %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}
           {% if include_exchanges and finding.request_response %}<div class="field-label">Request / Response</div><pre class="exchange">{{ finding.request_response }}</pre>{% endif %}

@@ -5,7 +5,8 @@ import json
 from pathlib import Path
 
 from webscan import __version__
-from webscan.core.models import ScanResult, Severity
+from webscan.core.models import Finding, ScanResult, Severity
+from webscan.core.registry import get_check, load_checks
 
 SARIF_LEVEL = {
     Severity.CRITICAL: "error",
@@ -17,30 +18,21 @@ SARIF_LEVEL = {
 
 
 def render(result: ScanResult) -> str:
-    rules: dict[str, dict] = {}
-    results: list[dict] = []
-
+    load_checks()
+    by_rule: dict[str, list[Finding]] = {}
     for finding in result.sorted_findings:
-        rule_id = finding.test_id
-        if rule_id not in rules:
-            rules[rule_id] = {
-                "id": rule_id,
-                "name": finding.title,
-                "shortDescription": {"text": finding.title},
-                "fullDescription": {"text": finding.risk_description or finding.title},
-                "help": {
-                    "text": finding.recommendation or "",
-                    "markdown": _help_markdown(finding),
-                },
-                "properties": {
-                    "tags": finding.classification.cwe + finding.classification.owasp_2021,
-                    "security-severity": str(finding.classification.cvss_v3 or _proxy_score(finding.severity)),
-                },
-            }
+        by_rule.setdefault(finding.test_id, []).append(finding)
+    rules = [_rule(rule_id, findings) for rule_id, findings in by_rule.items()]
+
+    results = []
+    for finding in result.sorted_findings:
+        message = f"{finding.title} ({finding.severity.label})"
+        if finding.risk_description and not _same_help(by_rule[finding.test_id]):
+            message += f"\n\n{finding.risk_description}"
         results.append({
-            "ruleId": rule_id,
+            "ruleId": finding.test_id,
             "level": SARIF_LEVEL[finding.severity],
-            "message": {"text": f"{finding.title} ({finding.severity.label})"},
+            "message": {"text": message},
             "locations": [{
                 "physicalLocation": {
                     "artifactLocation": {"uri": result.target},
@@ -58,12 +50,43 @@ def render(result: ScanResult) -> str:
                 "name": "webscan-light",
                 "version": __version__,
                 "informationUri": "https://github.com/lewisjohnvillamor/webscan-light",
-                "rules": list(rules.values()),
+                "rules": rules,
             }},
             "results": results,
         }],
     }
     return json.dumps(document, indent=2, ensure_ascii=False)
+
+
+def _same_help(findings: list[Finding]) -> bool:
+    return len({_help_markdown(f) for f in findings}) == 1
+
+
+def _rule(rule_id: str, findings: list[Finding]) -> dict:
+    """One rule for every finding of a check (e.g. one per vulnerable product).
+
+    It is named after the check rather than any one finding, and carries help
+    text only when that text holds for all of them.
+    """
+    spec = get_check(rule_id)
+    name = spec.description if spec else findings[0].title
+    shared = findings[0] if _same_help(findings) else None
+    tags = [tag for f in findings for tag in f.classification.cwe + f.classification.owasp_2021]
+    score = max(f.classification.cvss_v3 or _proxy_score(f.severity) for f in findings)
+    return {
+        "id": rule_id,
+        "name": name,
+        "shortDescription": {"text": name},
+        "fullDescription": {"text": (shared.risk_description if shared else "") or name},
+        "help": {
+            "text": (shared.recommendation if shared else "") or name,
+            "markdown": (_help_markdown(shared) if shared else "") or name,
+        },
+        "properties": {
+            "tags": list(dict.fromkeys(tags)),  # SARIF requires unique tags
+            "security-severity": str(score),
+        },
+    }
 
 
 def _proxy_score(severity: Severity) -> float:

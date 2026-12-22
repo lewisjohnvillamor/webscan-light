@@ -71,7 +71,7 @@ class Intel:
     def cves_for(self, vendor_product: str, version: str) -> list[CVE]:
         """CVEs whose configurations cover ``vendor_product`` at ``version``."""
         key = f"{vendor_product}@{version}"
-        cached = cache.get("nvd", key, max_age=86_400)
+        cached = cache.get("nvd", key, max_age=cache.max_age(self.offline))
         if cached is not None:
             return [CVE.from_dict(item) for item in cached]
         if self.offline:
@@ -79,7 +79,7 @@ class Intel:
 
         params = {
             "virtualMatchString": cpe_uri(vendor_product, version),
-            "resultsPerPage": "200",
+            "resultsPerPage": "2000",  # the API maximum; no product version comes close
         }
         headers = {"User-Agent": "webscan-light"}
         if self.api_key:
@@ -117,10 +117,12 @@ class Intel:
                 break
         score = None
         metrics = data.get("metrics") or {}
-        for key in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+        # Reports quote a CVSS v3 score, so other versions are only a fallback.
+        for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV40", "cvssMetricV2"):
             entries = metrics.get(key)
             if entries:
-                score = entries[0].get("cvssData", {}).get("baseScore")
+                entry = next((e for e in entries if e.get("type") == "Primary"), entries[0])
+                score = entry.get("cvssData", {}).get("baseScore")
                 break
         cwes = []
         for weakness in data.get("weaknesses", []):
@@ -136,7 +138,7 @@ class Intel:
             return
         missing = []
         for cve in cves:
-            cached = cache.get("epss", cve.id, max_age=86_400)
+            cached = cache.get("epss", cve.id, max_age=cache.max_age(self.offline))
             if cached is not None:
                 cve.epss_score = cached.get("epss")
                 cve.epss_percentile = cached.get("percentile")
@@ -169,10 +171,10 @@ class Intel:
                 cache.put("epss", cve.id, {"epss": score, "percentile": percentile})
 
     # -- CISA KEV -----------------------------------------------------------
-    def kev_ids(self) -> set[str]:
-        if self._kev is not None:
+    def kev_ids(self, refresh: bool = False) -> set[str]:
+        if self._kev is not None and not refresh:
             return self._kev
-        cached = cache.get("kev", "catalog", max_age=86_400)
+        cached = None if refresh else cache.get("kev", "catalog", max_age=cache.max_age(self.offline))
         if cached is None and not self.offline:
             try:
                 response = self.session.get(KEV_URL, timeout=self.timeout)

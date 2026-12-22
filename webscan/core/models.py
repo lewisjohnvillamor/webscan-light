@@ -75,7 +75,7 @@ class Classification:
         if self.cve:
             rows.append(("CVE", ", ".join(self.cve)))
         if self.cvss_v3 is not None:
-            rows.append(("CVSS V3", f"{self.cvss_v3:g}"))
+            rows.append(("CVSS V3", f"{self.cvss_v3:.1f}"))
         if self.cwe:
             rows.append(("CWE", ", ".join(self.cwe)))
         if self.owasp_2017:
@@ -184,10 +184,7 @@ class ScanResult:
     @property
     def sorted_findings(self) -> list[Finding]:
         """Highest risk first; ties keep the order the checks ran in."""
-        return sorted(
-            self.findings,
-            key=lambda f: (-int(f.severity), self.findings.index(f)),
-        )
+        return sorted(self.findings, key=lambda f: -int(f.severity))
 
     def as_dict(self) -> dict[str, Any]:
         return {

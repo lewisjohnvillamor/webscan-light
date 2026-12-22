@@ -3,10 +3,10 @@
 # The default Dockerfile stays lean; use this only when you want the adapters.
 
 FROM golang:1.26-bookworm AS nuclei-build
-# GOTOOLCHAIN=auto lets `go install` fetch a newer toolchain if a future nuclei
-# release requires one, so this build does not break on the next Go bump.
+# Pinned so a rebuild is reproducible; GOTOOLCHAIN=auto lets `go install` fetch a
+# newer toolchain when a nuclei bump requires one.
 ENV GOTOOLCHAIN=auto
-RUN go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
+RUN go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@v3.11.1
 
 FROM python:3.12-slim
 

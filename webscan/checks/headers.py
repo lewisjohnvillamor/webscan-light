@@ -70,6 +70,33 @@ UNSAFE_CSP_DIRECTIVES = {
 }
 
 
+SCRIPT_DIRECTIVES = ("script-src", "script-src-elem", "default-src")
+
+
+def _unsafe_csp_sources(policy: str) -> list[tuple[str, str]]:
+    """(directive, unsafe source) pairs that browsers would actually honour."""
+    found = []
+    for single in policy.split(","):  # repeated headers arrive comma-joined
+        seen = set()
+        for directive in single.split(";"):
+            name, *sources = directive.lower().split() or [""]
+            if not name or name in seen:  # only the first of a repeated directive counts
+                continue
+            seen.add(name)
+            if name not in (*SCRIPT_DIRECTIVES, "object-src", "style-src"):
+                continue
+            sources = [source.strip("'") for source in sources]
+            ignored = set()
+            if any(source.startswith(("nonce-", "sha256-", "sha384-", "sha512-")) for source in sources):
+                ignored.add("unsafe-inline")
+            if name in SCRIPT_DIRECTIVES and "strict-dynamic" in sources:
+                ignored |= {"unsafe-inline", "*", "data:"}
+            if name == "style-src":
+                ignored.add("data:")
+            found += [(name, token) for token in UNSAFE_CSP_DIRECTIVES if token in sources and token not in ignored]
+    return found
+
+
 @check("csp_unsafe", "Scanned for unsafe HTTP header Content Security Policy", order=21)
 def unsafe_csp(context: ScanContext) -> list[Finding]:
     response = context.root_response
@@ -79,20 +106,8 @@ def unsafe_csp(context: ScanContext) -> list[Finding]:
     if not policy:
         return []
 
-    rows: list[list[str]] = []
-    lowered = policy.lower()
-    for directive_part in policy.split(";"):
-        directive_part = directive_part.strip()
-        if not directive_part:
-            continue
-        name = directive_part.split()[0].lower()
-        if name not in ("script-src", "default-src", "object-src", "style-src", "script-src-elem"):
-            continue
-        for token, reason in UNSAFE_CSP_DIRECTIVES.items():
-            if re.search(rf"(^|\s)'?{re.escape(token)}'?(\s|$)", directive_part, re.I):
-                rows.append([context.target, name, f"'{token}' — {reason}"])
-    if not lowered.strip():
-        return []
+    rows = [[context.target, name, f"'{token}' — {UNSAFE_CSP_DIRECTIVES[token]}"]
+            for name, token in _unsafe_csp_sources(policy)]
     if not rows:
         return []
     return [
@@ -124,8 +139,13 @@ def missing_hsts(context: ScanContext) -> list[Finding]:
     response = context.root_response
     if not response or not response.ok or not context.is_https:
         return []
-    if response.header("Strict-Transport-Security"):
+    header = response.header("Strict-Transport-Security") or ""
+    max_age = re.search(r'(?i)(?:^|;)\s*max-age\s*=\s*"?(\d+)', header)
+    if max_age and int(max_age.group(1)) > 0:
         return []
+    evidence = "Response does not include the HTTP Strict-Transport-Security header"
+    if header:
+        evidence = f"Strict-Transport-Security: {header} — without a positive max-age, browsers ignore it"
     return [
         Finding(
             test_id="hsts",
@@ -135,8 +155,7 @@ def missing_hsts(context: ScanContext) -> list[Finding]:
             port=context.port,
             table=Table(
                 columns=["URL", "Evidence"],
-                rows=[[context.target,
-                       "Response does not include the HTTP Strict-Transport-Security header"]],
+                rows=[[context.target, evidence]],
             ),
             risk_description=(
                 "The risk is that an attacker positioned on the network can downgrade the "
@@ -163,7 +182,8 @@ def missing_xcto(context: ScanContext) -> list[Finding]:
     response = context.root_response
     if not response or not response.ok:
         return []
-    if (response.header("X-Content-Type-Options") or "").lower().strip() == "nosniff":
+    # Set by both a proxy and the app it arrives as "nosniff, nosniff"; browsers use the first.
+    if (response.header("X-Content-Type-Options") or "").split(",")[0].strip().lower() == "nosniff":
         return []
     return [
         Finding(

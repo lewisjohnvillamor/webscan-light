@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import concurrent.futures
+import difflib
+import secrets
 
-from webscan.core.http import HttpClient, normalize_target
+from webscan.core.http import HttpClient, Response, normalize_target
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
 from webscan.core.toolreport import Section, ToolReport
 
@@ -13,6 +15,19 @@ from .wordlists import DIRECTORIES, load_words
 SENSITIVE = {".env", ".git/config", ".git", "wp-config.php.bak", "config.php", "backup.sql",
              "dump.sql", ".htpasswd", "web.config", ".DS_Store", "phpinfo.php", "server-status",
              ".svn", "composer.lock", "docker-compose.yml", "Dockerfile", "database", "backup"}
+
+
+def _same_answer(resp: Response, path: str, baseline: Response, missing: str) -> bool:
+    """Does ``path`` get the answer the site gives to a path that cannot exist?"""
+    if resp.status_code != baseline.status_code:
+        return False
+    if 300 <= resp.status_code < 400:
+        return (resp.header("Location") or "") == (baseline.header("Location") or "").replace(missing, path)
+    if resp.status_code != 200:
+        return True
+    # Error pages may echo the path or carry a nonce, so near-identical is enough.
+    ours, theirs = resp.text[:2000], baseline.text[:2000].replace(missing, path)
+    return ours == theirs or difflib.SequenceMatcher(None, ours, theirs, autojunk=False).ratio() > 0.9
 
 
 @tool(id="urlfuzzer", name="URL Fuzzer", category="Recon", glyph="🗂", order=60,
@@ -27,22 +42,29 @@ def run(target: str, options: ToolOptions) -> ToolReport:
     report.params = [("Base URL", base), ("Paths tested", str(len(words)))]
 
     client = HttpClient(timeout=options.timeout, verify_tls=options.verify_tls, delay=options.delay,
-                        extra_headers={"Cookie": options.cookie} if options.cookie else None)
-    # Calibrate against a random path so we can recognise soft-404s.
-    baseline = client.get(f"{base}/webscan-not-there-{abs(hash(base)) % 99999}")
-    soft404_len = len(baseline.text) if baseline.ok and baseline.status_code == 200 else -1
+                        cookie=options.cookie, cookie_url=base)
+    # Calibrate against random paths to recognise a catch-all page, redirect or denial.
+    # Servers often refuse every dotfile, so those get their own reference.
+    token = secrets.token_hex(6)
+    baselines = {name: client.get(f"{base}/{name}", allow_redirects=False) for name in (token, f".{token}")}
+    failed = next((resp for resp in baselines.values() if not resp.ok), None)
+    if failed:
+        report.errors.append(f"Could not fetch {base}: {failed.error}")
+        return report.finish("Failed")
 
     rows: list[list[str]] = []
 
     def probe(path: str):
+        path = path.lstrip("/")
         url = f"{base}/{path}"
         resp = client.get(url, allow_redirects=False)
         if not resp.ok:
             return None
         code = resp.status_code
         if code in (200, 201, 204, 301, 302, 307, 401, 403, 405, 500):
-            if code == 200 and soft404_len > 0 and abs(len(resp.text) - soft404_len) < 32:
-                return None  # looks like the catch-all page
+            missing = f".{token}" if path.startswith(".") else token
+            if _same_answer(resp, path, baselines[missing], missing):
+                return None
             return [path, str(code), str(len(resp.content)),
                     resp.header("Location") or resp.header("Content-Type") or "-"]
         return None

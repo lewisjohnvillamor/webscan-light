@@ -17,8 +17,9 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess  # nosec B404: fixed argv list, no shell
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
+from webscan.core import scope
 from webscan.core.http import normalize_target
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
 from webscan.core.toolreport import Section, ToolReport
@@ -132,7 +133,8 @@ def _coerce_float(value) -> float | None:
       description="Template-based vulnerability scanning via the external nuclei engine "
                   "(optional; results folded into the report).")
 def run(target: str, options: ToolOptions) -> ToolReport:
-    base = normalize_target(target)
+    parsed = urlparse(normalize_target(target, keep_query=True))
+    base = urlunparse(parsed._replace(query=parsed.query.replace(",", "%2C")))
     report = ToolReport(tool="nuclei", tool_name="Nuclei (templates)", target=base)
 
     binary = path()
@@ -149,9 +151,17 @@ def run(target: str, options: ToolOptions) -> ToolReport:
             "authorization box (UI) to confirm you are permitted to test this target.")
         return report.finish("Blocked")
 
-    # Guard against a target that could be read as a flag by the Go arg parser.
-    if base.strip().startswith("-"):
-        report.errors.append("Refusing an unsafe target that begins with '-'.")
+    # nuclei reads a comma-separated -target as several targets, none of which
+    # would have passed the scope check.
+    if "," in base:
+        report.errors.append("Refusing a target that contains a comma.")
+        return report.finish("Blocked")
+
+    if scope.connect_guard_active() and not scope.unguarded_engines_allowed():
+        report.errors.append(
+            "nuclei resolves hosts and follows redirects itself, outside the SSRF guard, so it "
+            "is disabled in the web UI unless WEBSCAN_ALLOW_UNGUARDED_ENGINES=1 is set. "
+            "The CLI is unaffected.")
         return report.finish("Blocked")
 
     extra = options.extra or {}
@@ -178,16 +188,19 @@ def run(target: str, options: ToolOptions) -> ToolReport:
         ("Templates", str(extra.get("templates", "default set"))),
     ]
 
-    timed_out = False
+    failed = timed_out = False
     stdout = ""
     try:
         result = subprocess.run(  # nosec B603: fixed argv, no shell
             command, capture_output=True, text=True, timeout=budget)
         stdout = result.stdout or ""
-        if result.stderr and "matched" not in result.stderr.lower():
-            for line in result.stderr.splitlines():
-                if line.strip() and not line.startswith("["):
-                    report.errors.append(line.strip()[:200])
+        lines = [line.strip() for line in (result.stderr or "").splitlines() if line.strip()]
+        # "[INF]" and "[WRN]" lines are progress output; the rest explain a failure.
+        problems = [line[:200] for line in lines if not line.startswith("[") or line.startswith(("[FTL]", "[ERR]"))]
+        report.errors.extend(problems[:20])
+        failed = result.returncode != 0 or any(line.startswith("[FTL]") for line in lines)
+        if failed and not problems:
+            report.errors.append(f"nuclei exited with status {result.returncode}.")
     except subprocess.TimeoutExpired as exc:
         timed_out = True
         stdout = (exc.stdout.decode() if isinstance(exc.stdout, bytes) else exc.stdout) or ""
@@ -211,6 +224,8 @@ def run(target: str, options: ToolOptions) -> ToolReport:
             parsed += 1
 
     report.stats = [("Findings", str(parsed)), ("Templates run", "nuclei default/selected")]
+    if failed:
+        return report.finish("Error")
     if not parsed and not timed_out:
         report.sections.append(Section(
             title="No template matches",

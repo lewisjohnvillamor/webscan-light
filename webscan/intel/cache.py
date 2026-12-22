@@ -8,6 +8,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+DAY = 86_400
+
+
+def max_age(offline: bool, online: float = DAY) -> float:
+    """How old an entry may be: offline there is nothing newer, so any age will do."""
+    return float("inf") if offline else online
+
 
 def cache_dir() -> Path:
     base = os.environ.get("WEBSCAN_CACHE_DIR")
@@ -23,22 +30,20 @@ def _path_for(namespace: str, key: str) -> Path:
     return directory / f"{digest}.json"
 
 
-def get(namespace: str, key: str, max_age: int = 86_400) -> Any | None:
-    path = _path_for(namespace, key)
-    if not path.exists():
-        return None
+def get(namespace: str, key: str, max_age: float = DAY) -> Any | None:
+    # A broken cache (unwritable directory, damaged file) is only ever a miss.
     try:
-        payload = json.loads(path.read_text())
-    except (json.JSONDecodeError, OSError):
+        payload = json.loads(_path_for(namespace, key).read_text(encoding="utf-8"))
+        if time.time() - payload["_cached_at"] > max_age:
+            return None
+        return payload["value"]
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):  # RuntimeError: no home directory
         return None
-    if time.time() - payload.get("_cached_at", 0) > max_age:
-        return None
-    return payload.get("value")
 
 
 def put(namespace: str, key: str, value: Any) -> None:
-    path = _path_for(namespace, key)
     try:
-        path.write_text(json.dumps({"_cached_at": time.time(), "value": value}))
-    except OSError:
+        _path_for(namespace, key).write_text(json.dumps({"_cached_at": time.time(), "value": value}),
+                                             encoding="utf-8")
+    except (OSError, RuntimeError):
         pass  # a broken cache must never break a scan

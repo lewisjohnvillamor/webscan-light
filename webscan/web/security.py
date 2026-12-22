@@ -13,7 +13,9 @@ from starlette.requests import Request
 HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
+    # "no-referrer" would make browsers send "Origin: null" with the UI's own forms,
+    # which the cross-site check could not tell from a forged request.
+    "Referrer-Policy": "same-origin",
     "Cross-Origin-Opener-Policy": "same-origin",
     "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
 }
@@ -22,6 +24,9 @@ HEADERS = {
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         response = await call_next(request)
+        if request.scope["path"].startswith("/report/"):
+            # The result page previews the report in a frame of its own.
+            response.headers["X-Frame-Options"] = "SAMEORIGIN"
         for name, value in HEADERS.items():
             response.headers.setdefault(name, value)
         return response

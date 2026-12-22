@@ -18,7 +18,8 @@ def robots_txt(context: ScanContext) -> list[Finding]:
     ctype = (response.header("Content-Type") or "").lower()
     if "html" in ctype:  # soft-404 that returns the site's index page
         return []
-    if not re.search(r"(?im)^\s*(user-agent|disallow|allow|sitemap)\s*:", response.text):
+    # [^\S\n], not \s: crossing lines would rescan a run of blank lines from each one.
+    if not re.search(r"(?im)^[^\S\n]*(user-agent|disallow|allow|sitemap)\s*:", response.text):
         return []
     return [
         Finding(
@@ -50,6 +51,8 @@ def security_txt(context: ScanContext) -> list[Finding]:
     candidates = ["/.well-known/security.txt", "/security.txt"]
     for path in candidates:
         response = context.fetch(path)
+        if "html" in (response.header("Content-Type") or "").lower():
+            continue  # soft-404 or single-page app: "Contact:" on a web page proves nothing
         if response.ok and response.status_code == 200 and "contact:" in response.text.lower():
             return []
     missing_url = context.url_for(candidates[0])
@@ -87,12 +90,13 @@ def client_access_policy(context: ScanContext) -> list[Finding]:
         response = context.fetch(path)
         if not response.ok or response.status_code != 200:
             continue
-        if "xml" not in (response.header("Content-Type") or "").lower() and "<" not in response.text[:200]:
+        if not re.search(r"<(cross-domain-policy|access-policy)\b", response.text, re.I):
             continue
-        wildcard = bool(re.search(r'domain\s*=\s*"\*"', response.text, re.I))
+        # Flash writes domain="*", Silverlight <domain uri="*">.
+        wildcard = bool(re.search(r"""\b(domain|uri)\s*=\s*["']\*["']""", response.text, re.I))
         rows.append([
             response.url,
-            "Wildcard policy (domain=\"*\") — any domain may read cross-origin data"
+            "Wildcard policy (\"*\") — any domain may read cross-origin data"
             if wildcard else "Policy file present",
         ])
     if not rows:

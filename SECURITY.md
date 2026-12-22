@@ -15,9 +15,11 @@ against systems you own or have explicit written permission to test. See the
 
 ## Hardening a self-hosted deployment
 
-- Set `WEBSCAN_TOKEN` to require authentication for the web UI/API.
+- Set a strong `WEBSCAN_TOKEN`; without one, `serve` generates a new token each
+  time it starts on a non-loopback address.
 - Keep the default loopback bind, or place the UI behind an authenticating
   reverse proxy; restrict egress with `WEBSCAN_ALLOW_PRIVATE` left unset so the
-  SSRF scope guard blocks internal/metadata targets.
+  SSRF scope guard blocks internal/metadata targets, and
+  `WEBSCAN_ALLOW_UNGUARDED_ENGINES` unset unless you need nuclei or rendering.
 - Treat the request-logger URLs and stored reports as sensitive (they may
   contain findings and captured requests).

@@ -2,7 +2,6 @@
 {% block title %}{{ card.name }} — webscan-light{% endblock %}
 {% block content %}
 {% set needs_ports = card.id in ["ports","network"] %}
-{% set needs_wordlist = card.id in ["urlfuzzer","subdomains","vhosts","takeover"] %}
 {% set is_active = card.active %}
 
 {% if card.local_fs %}
@@ -31,8 +30,10 @@
     </div>
   </div>
 
-  <button type="submit">Upload &amp; scan →</button>
-  <a class="btn secondary" href="/">Cancel</a>
+  <div class="actions">
+    <button type="submit">Upload &amp; scan →</button>
+    <a class="btn secondary" href="/">Cancel</a>
+  </div>
 </form>
 
 {% else %}
@@ -62,12 +63,6 @@
       <input type="text" id="ports" name="ports" placeholder="top100 | top1000 | 1-1024 | 80,443">
     </div>
     {% endif %}
-    {% if needs_wordlist %}
-    <div class="field">
-      <label for="wordlist">Custom wordlist path (optional)</label>
-      <input type="text" id="wordlist" name="wordlist" placeholder="/path/to/wordlist.txt">
-    </div>
-    {% endif %}
     <div class="field">
       <label for="max_items">{{ 'Max hosts' if card.id=='network' else 'Max items / pages' }} (0 = default)</label>
       <input type="number" id="max_items" name="max_items" value="0" min="0" max="5000">
@@ -89,20 +84,28 @@
   <div class="checks">
     <label><input type="checkbox" name="force" value="true"> Force fresh scan (ignore cache)</label>
     <label><input type="checkbox" name="offline" value="true"> Offline (cached data only)</label>
-    <label><input type="checkbox" name="render" value="true"> Render JS (headless Chromium)</label>
+    {% if render_available %}<label><input type="checkbox" name="render" value="true"> Render JS (headless Chromium)</label>{% endif %}
     <label><input type="checkbox" name="insecure" value="true"> Skip TLS verification</label>
     {% if card.id == "sqli" %}<label><input type="checkbox" name="time_based" value="true"> Enable time-based probe</label>{% endif %}
   </div>
 
+  {% if card.id == "website" %}
+  <div class="checks">
+    <label><input type="checkbox" name="authorized" value="true">
+      I am authorised to test this target: also try the PUT, DELETE and CONNECT methods, which could change content</label>
+  </div>
+  {% endif %}
   {% if is_active %}
   <div class="checks">
-    <label style="font-weight:600"><input type="checkbox" name="authorized" value="true" {{ 'required' if card.id in ['xss','sqli'] else '' }}>
+    <label style="font-weight:600"><input type="checkbox" name="authorized" value="true" required>
       I am authorised to test this target</label>
   </div>
   {% endif %}
 
-  <button type="submit">Start scan →</button>
-  <a class="btn secondary" href="/">Cancel</a>
+  <div class="actions">
+    <button type="submit">Start scan →</button>
+    <a class="btn secondary" href="/">Cancel</a>
+  </div>
 </form>
 {% endif %}
 {% endblock %}

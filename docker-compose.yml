@@ -1,8 +1,7 @@
 services:
   webscan:
     build: .
-    # Published on loopback only: the UI has no authentication and can be used
-    # to make this container reach any address. See "Exposure" in the README.
+    # Published on loopback only. See "Exposure" in the README before changing it.
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -12,10 +11,18 @@ services:
       - WEBSCAN_DATA_DIR=/data
       # Optional: a free NVD key raises the CVE lookup rate limit.
       - WEBSCAN_NVD_API_KEY=${WEBSCAN_NVD_API_KEY:-}
-      # Recommended when exposing the UI: require a token to sign in.
+      # The token to sign in with. If unset, a new one is generated on every start:
+      # see it with `docker compose logs webscan`.
       - WEBSCAN_TOKEN=${WEBSCAN_TOKEN:-}
+      # Set to 1 to run without a token (only while the port stays on loopback).
+      - WEBSCAN_NO_AUTH=${WEBSCAN_NO_AUTH:-}
+      # Extra host names the UI may be opened under without a token (comma-separated).
+      - WEBSCAN_ALLOWED_HOSTS=${WEBSCAN_ALLOWED_HOSTS:-}
       # Set to 1 to allow scanning private/internal targets.
       - WEBSCAN_ALLOW_PRIVATE=${WEBSCAN_ALLOW_PRIVATE:-}
+      # Set to 1 to allow nuclei and page rendering in the UI, which the scope guard
+      # cannot confine to public addresses.
+      - WEBSCAN_ALLOW_UNGUARDED_ENGINES=${WEBSCAN_ALLOW_UNGUARDED_ENGINES:-}
       # Alerts on new findings from scheduled scans (optional).
       - WEBSCAN_WEBHOOK_URL=${WEBSCAN_WEBHOOK_URL:-}
     restart: unless-stopped

@@ -22,6 +22,9 @@ DEFAULT_UA = (
     "(KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36"
 )
 
+# Operator-supplied credentials; never written into stored or shared reports.
+SENSITIVE_HEADERS = {"authorization", "cookie", "proxy-authorization"}
+
 
 @dataclass
 class Response:
@@ -53,7 +56,8 @@ class Response:
     def raw_exchange(self) -> str:
         """A printable request/response pair, as shown in the reference report."""
         lines = [f"{self.request_method} {self.url}"]
-        lines += [f"{k}: {v}" for k, v in self.request_headers.items()]
+        lines += [f"{k}: {'[redacted]' if k.lower() in SENSITIVE_HEADERS else v}"
+                  for k, v in self.request_headers.items()]
         lines.append("")
         lines.append(f"HTTP {self.status_code}")
         lines += [f"{k}: {v}" for k, v in self.headers.items()]
@@ -83,8 +87,12 @@ class HttpClient:
         max_bytes: int = 3_000_000,
         extra_headers: dict[str, str] | None = None,
         delay: float = 0.0,
+        max_seconds: float = 60.0,
+        cookie: str = "",
+        cookie_url: str = "",
     ) -> None:
         self.timeout = timeout
+        self.max_seconds = max(max_seconds, timeout)
         self.delay = max(0.0, delay)
         self._last_request = 0.0
         self.user_agent = user_agent
@@ -94,7 +102,7 @@ class HttpClient:
         self.request_count = 0
         self.total_elapsed_ms = 0
         self.session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=0)
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=64, max_retries=0)
         self.session.mount("http://", adapter)
         self.session.mount("https://", adapter)
         self.base_headers = {
@@ -105,6 +113,9 @@ class HttpClient:
         if extra_headers:
             self.base_headers.update(extra_headers)
         self._cache: dict[tuple[str, str], Response] = {}
+        self._credential_url = ""
+        if cookie:
+            self.set_cookie_string(cookie, cookie_url)
 
     def request(
         self,
@@ -120,6 +131,8 @@ class HttpClient:
             return self._cache[key]
 
         headers = dict(self.base_headers)
+        if self._credential_url and not self._may_send_credentials(url):
+            headers = {k: v for k, v in headers.items() if k.lower() not in SENSITIVE_HEADERS}
         headers.update(kwargs.pop("headers", {}) or {})
         self._throttle()
         started = time.monotonic()
@@ -134,7 +147,7 @@ class HttpClient:
                 stream=True,
                 **kwargs,
             )
-            body = raw.raw.read(self.max_bytes, decode_content=True) or b""
+            body = self._read_body(raw, started)
             elapsed_ms = int((time.monotonic() - started) * 1000)
             try:
                 text = body.decode(raw.encoding or "utf-8", errors="replace")
@@ -149,11 +162,16 @@ class HttpClient:
                 elapsed_ms=elapsed_ms,
                 request_method=method.upper(),
                 request_headers=headers,
-                cookies=_set_cookie_headers(raw),
+                # A session cookie is often set by the redirect that follows a login.
+                cookies=[cookie for hop in (*raw.history, raw)
+                         if urlparse(hop.url).hostname == urlparse(raw.url).hostname
+                         for cookie in _set_cookie_headers(hop)],
                 history=[h.url for h in raw.history],
             )
             raw.close()
-        except requests.RequestException as exc:
+        # Reading the body ourselves surfaces urllib3 errors directly, and a hostile
+        # Location header can raise ValueError/UnicodeError while being parsed.
+        except (requests.RequestException, urllib3.exceptions.HTTPError, OSError, ValueError) as exc:
             elapsed_ms = int((time.monotonic() - started) * 1000)
             response = Response(
                 url=url,
@@ -174,6 +192,33 @@ class HttpClient:
             self._cache[key] = response
         return response
 
+    def bind_credentials(self, url: str) -> None:
+        """Send credential headers (-H Authorization/Cookie) only to ``url``'s host."""
+        self._credential_url = url
+
+    def _may_send_credentials(self, url: str) -> bool:
+        home, dest = urlparse(self._credential_url), urlparse(url)
+        downgraded = home.scheme == "https" and dest.scheme != "https"
+        return home.hostname == dest.hostname and not downgraded
+
+    def _read_body(self, raw: requests.Response, started: float) -> bytes:
+        """Read up to ``max_bytes`` (decoded), giving up after ``max_seconds`` in total.
+
+        The socket timeout only bounds the gap between packets, so a server that
+        drips one byte at a time could otherwise hold a worker forever.
+        """
+        chunks: list[bytes] = []
+        remaining = self.max_bytes
+        while remaining > 0:
+            chunk = raw.raw.read1(min(remaining, 65536), decode_content=True)
+            if not chunk:
+                break
+            chunks.append(chunk[:remaining])
+            remaining -= len(chunk)
+            if time.monotonic() - started > self.max_seconds:
+                break
+        return b"".join(chunks)
+
     def _throttle(self) -> None:
         """Enforce a global minimum interval between requests, if configured."""
         if self.delay <= 0:
@@ -184,13 +229,24 @@ class HttpClient:
                 time.sleep(wait)
             self._last_request = time.monotonic()
 
-    def set_cookie_string(self, cookie: str) -> None:
-        """Load a "name=value; name2=value2" cookie string into the session."""
+    def set_cookie_string(self, cookie: str, url: str) -> None:
+        """Load a "name=value; name2=value2" cookie string, bound to ``url``'s host.
+
+        Without a domain, requests sends a cookie to every host it contacts; for
+        an HTTPS target it is also marked Secure so it never travels in clear.
+        """
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        if not host:
+            raise ValueError("a cookie needs the URL of the site it belongs to")
+        # http.cookiejar matches dotless hosts (localhost) under the .local suffix.
+        domain = host if "." in host or ":" in host else f"{host}.local"
         for part in (cookie or "").split(";"):
             if "=" in part:
                 name, value = part.split("=", 1)
                 if name.strip():
-                    self.session.cookies.set(name.strip(), value.strip())
+                    self.session.cookies.set(name.strip(), value.strip(), domain=domain,
+                                             secure=parsed.scheme == "https")
 
     def get(self, url: str, **kwargs: Any) -> Response:
         return self.request("GET", url, **kwargs)
@@ -205,7 +261,7 @@ class HttpClient:
         return int(self.total_elapsed_ms / self.request_count)
 
 
-def normalize_target(target: str) -> str:
+def normalize_target(target: str, keep_query: bool = False) -> str:
     """Accept ``example.com`` as readily as a full URL."""
     target = target.strip()
     if not target:
@@ -218,7 +274,8 @@ def normalize_target(target: str) -> str:
     if not parsed.netloc:
         raise ValueError(f"invalid target: {target}")
     path = parsed.path or "/"
-    return f"{parsed.scheme}://{parsed.netloc}{path}"
+    query = f"?{parsed.query}" if keep_query and parsed.query else ""
+    return f"{parsed.scheme}://{parsed.netloc}{path}{query}"
 
 
 def same_origin(a: str, b: str) -> bool:

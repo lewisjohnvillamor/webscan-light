@@ -1,6 +1,8 @@
 """HTTP method checks."""
 from __future__ import annotations
 
+import re
+
 from webscan.core.context import ScanContext
 from webscan.core.models import Confidence, Finding, Severity, Table
 from webscan.core.registry import check
@@ -52,25 +54,36 @@ def http_options(context: ScanContext) -> list[Finding]:
     ]
 
 
-DEBUG_METHODS = ("TRACE", "TRACK", "DEBUG", "PUT", "DELETE", "CONNECT")
+DEBUG_METHODS = ("TRACE", "TRACK", "DEBUG")
+# A server that honours these may create, overwrite or delete content, so they
+# are only sent when the operator has confirmed they may test the target.
+WRITE_METHODS = ("PUT", "DELETE", "CONNECT")
+# No server implements this one: whatever it gets is how unknown methods are answered.
+BOGUS_METHOD = "WEBSCANX"
 
 
 @check("debug_methods", "Scanned for enabled HTTP debug methods", order=41)
 def debug_methods(context: ScanContext) -> list[Finding]:
     rows: list[list[str]] = []
-    for method in DEBUG_METHODS:
+    methods = DEBUG_METHODS + (WRITE_METHODS if context.shared.get("authorized") else ())
+    baseline = context.client.request(
+        BOGUS_METHOD, context.target, allow_redirects=False, cache=True
+    )
+    ignores_method = baseline.ok and 200 <= baseline.status_code < 300
+    for method in methods:
         response = context.client.request(
             method, context.target, allow_redirects=False, cache=True
         )
         if not response.ok:
             continue
-        # 2xx to TRACE/TRACK that echoes the request, or any 2xx to a write method,
-        # means the server actually honours the method rather than rejecting it.
+        # An echoed request line proves TRACE/TRACK. A 2xx to the others only means
+        # something if the server does not say 2xx to any method at all.
         if method in ("TRACE", "TRACK"):
-            if response.status_code == 200 and "TRACE" in response.text.upper()[:200]:
+            if response.status_code == 200 and re.search(
+                    rf"(?m)^{method}\s+\S+\s+HTTP/", response.text[:4000]):
                 rows.append([context.target, method,
                              f"Server echoed the request back with status {response.status_code}"])
-        elif 200 <= response.status_code < 300:
+        elif not ignores_method and 200 <= response.status_code < 300:
             rows.append([context.target, method,
                          f"Server accepted the request with status {response.status_code}"])
     if not rows:

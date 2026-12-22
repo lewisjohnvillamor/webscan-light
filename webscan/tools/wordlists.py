@@ -36,7 +36,7 @@ TAKEOVER_SIGNATURES = [
                                       "For root URLs (like http://example.com/) you must provide an index.html file"]),
     ("Amazon S3", ["amazonaws.com"], ["NoSuchBucket", "The specified bucket does not exist"]),
     ("Heroku", ["herokuapp.com", "herokudns.com"], ["No such app", "herokucdn.com/error-pages/no-such-app.html"]),
-    ("Amazon CloudFront", ["cloudfront.net"], ["The request could not be satisfied", "ERROR: The request could not be satisfied"]),  # noqa: E501
+    ("Amazon CloudFront", ["cloudfront.net"], []),  # its error page also covers WAF and geo blocks
     ("Fastly", ["fastly.net"], ["Fastly error: unknown domain"]),
     ("Shopify", ["myshopify.com"], ["Sorry, this shop is currently unavailable", "Only one step left!"]),
     ("Zendesk", ["zendesk.com"], ["Help Center Closed"]),
@@ -59,5 +59,5 @@ def load_words(builtin: list[str], path: str = "") -> list[str]:
     if not path:
         return builtin
     lines = Path(path).read_text(errors="replace").splitlines()
-    words = [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+    words = [line.strip() for line in lines if line.strip() and not line.strip().startswith("#")]
     return words or builtin

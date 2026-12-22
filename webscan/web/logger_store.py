@@ -12,6 +12,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+MAX_BODY_BYTES = 64 * 1024  # stored per captured request
+
 
 @dataclass
 class LoggedRequest:
@@ -26,7 +28,7 @@ class LoggedRequest:
     def as_dict(self) -> dict:
         return {
             "method": self.method, "path": self.path, "query": self.query,
-            "headers": self.headers, "body": self.body[:2000], "remote": self.remote,
+            "headers": self.headers, "body": self.body, "remote": self.remote,
             "at": self.at.isoformat(),
         }
 
@@ -56,14 +58,16 @@ class LoggerStore:
         return entry
 
     def record(self, token: str, request: LoggedRequest) -> bool:
-        entry = self._tokens.get(token)
-        if not entry:
-            return False
-        entry.requests.appendleft(request)
-        return True
+        with self._lock:
+            entry = self._tokens.get(token)
+            if not entry:
+                return False
+            entry.requests.appendleft(request)
+            return True
 
     def get(self, token: str) -> LoggerToken | None:
-        return self._tokens.get(token)
+        with self._lock:
+            return self._tokens.get(token)
 
     def all(self) -> list[LoggerToken]:
         with self._lock:

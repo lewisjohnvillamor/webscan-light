@@ -7,14 +7,13 @@ only; it never modifies data and sends no destructive statements.
 from __future__ import annotations
 
 import re
-import time
 
 from webscan.core.http import HttpClient, normalize_target
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
 from webscan.core.toolreport import Section, ToolReport
 
 from .base import ToolOptions, tool
-from .injection import discover
+from .injection import InjectionPoint, confirmed_delay, discover
 
 SQL_ERRORS = [
     (re.compile(r"(?i)SQL syntax.*MySQL"), "MySQL"),
@@ -31,18 +30,32 @@ SQL_ERRORS = [
 ERROR_PROBES = ["'", '"', "')", "';"]
 
 
-def _error_dbms(text: str) -> str | None:
+def _error_dbms(text: str, baseline: str = "") -> str | None:
     for pattern, dbms in SQL_ERRORS:
-        if pattern.search(text):
+        if pattern.search(text) and not pattern.search(baseline):
             return dbms
     return None
+
+
+def _boolean_differs(client: HttpClient, point: InjectionPoint) -> bool:
+    """True when a true condition keeps the page as it is and a false one changes it, repeatably."""
+    original = point.original
+    true, false = f"{original}' AND '1'='1", f"{original}' AND '1'='2"
+    # True-false-false-true: content that merely alternates or rotates breaks the pattern.
+    replies = [point.send(client, value) for value in (original, true, false, false, true)]
+    if not all(r.ok for r in replies) or replies[1].status_code != replies[2].status_code:
+        return False
+    base, true1, false1, false2, true2 = (len(r.text) for r in replies)
+    delta = abs(true1 - false1)
+    noise = max(abs(true1 - true2), abs(false1 - false2), abs(base - true1))
+    return delta > 40 and noise * 4 < delta
 
 
 @tool(id="sqli", name="SQLi Detector", category="Exploit", glyph="💉", order=71,
       target_hint="URL with parameters", active=True,
       description="Actively test parameters for SQL injection (error, boolean and time based).")
 def run(target: str, options: ToolOptions) -> ToolReport:
-    base = normalize_target(target)
+    base = normalize_target(target, keep_query=True)
     report = ToolReport(tool="sqli", tool_name="SQLi Detector", target=base)
     report.params = [("Target", base), ("Mode", "active (read-only probes)")]
 
@@ -53,8 +66,9 @@ def run(target: str, options: ToolOptions) -> ToolReport:
         return report.finish("Blocked")
 
     client = HttpClient(timeout=max(options.timeout, 12), verify_tls=options.verify_tls, delay=options.delay,
-                        extra_headers={"Cookie": options.cookie} if options.cookie else None)
-    points = discover(client, base, max_pages=options.max_items or 10, max_depth=2, render=options.render)
+                        cookie=options.cookie, cookie_url=base)
+    points = discover(client, base, max_pages=options.max_items or 10, max_depth=2, render=options.render,
+                      cookie=options.cookie)
     report.stats = [("Injection points", str(len(points)))]
     if not points:
         report.sections.append(Section(title="Injection points",
@@ -63,45 +77,31 @@ def run(target: str, options: ToolOptions) -> ToolReport:
 
     tested_rows: list[list[str]] = []
     for point in points:
-        original = point.base_params.get(point.param, "1")
+        original = point.original
         result = "no signal"
         detected = None
+        baseline = point.send(client, original)
 
         # 1) Error-based.
-        for probe in ERROR_PROBES:
-            method, url, data = point.build(f"{original}{probe}")
-            resp = client.request(method, url, data=data, cache=False)
-            if resp.ok:
-                dbms = _error_dbms(resp.text)
-                if dbms:
-                    detected = ("error-based", dbms, f"{original}{probe}")
-                    result = f"error-based ({dbms})"
-                    break
+        for probe in ERROR_PROBES if baseline.ok else []:
+            resp = point.send(client, f"{original}{probe}")
+            dbms = _error_dbms(resp.text, baseline.text) if resp.ok else None
+            if dbms:
+                detected = ("error-based", dbms, f"{original}{probe}")
+                result = f"error-based ({dbms})"
+                break
 
         # 2) Boolean-based differential.
-        if not detected:
-            m1, u1, d1 = point.build(f"{original}' AND '1'='1")
-            m2, u2, d2 = point.build(f"{original}' AND '1'='2")
-            r_true = client.request(m1, u1, data=d1, cache=False)
-            r_false = client.request(m2, u2, data=d2, cache=False)
-            if r_true.ok and r_false.ok and r_true.status_code == r_false.status_code:
-                delta = abs(len(r_true.text) - len(r_false.text))
-                if delta > 40 and len(r_true.text) != len(r_false.text):
-                    baseline = client.request(*point.build(original)[:2],
-                                              data=point.build(original)[2], cache=False)
-                    if baseline.ok and abs(len(baseline.text) - len(r_true.text)) < delta:
-                        detected = ("boolean-based", "differential response", "' AND '1'='1 vs '1'='2")
-                        result = "boolean-based (response differs)"
+        if not detected and _boolean_differs(client, point):
+            detected = ("boolean-based", "differential response", "' AND '1'='1 vs '1'='2")
+            result = "boolean-based (response differs)"
 
         # 3) Time-based (opt-in via active; kept to one careful probe).
         if not detected and options.extra.get("time_based") == "1":
-            payload = f"{original}'; SELECT pg_sleep(4)-- -"
-            method, url, data = point.build(payload)
-            start = time.monotonic()
-            resp = client.request(method, url, data=data, cache=False)
-            elapsed = time.monotonic() - start
-            if resp.ok and elapsed > 3.5:
-                detected = ("time-based", "delayed response", payload)
+            elapsed = confirmed_delay(
+                client, point, lambda n, base=original: f"{base}'; SELECT pg_sleep({n})-- -", long=4, short=2)
+            if elapsed:
+                detected = ("time-based", "delayed response", f"{original}'; SELECT pg_sleep(4)-- -")
                 result = f"time-based ({elapsed:.1f}s delay)"
 
         tested_rows.append([point.method, point.param, result])

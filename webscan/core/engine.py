@@ -14,7 +14,7 @@ from .context import ScanContext
 from .http import HttpClient, default_port, normalize_target
 from .models import ScanResult, ScanStats
 from .registry import all_checks, load_checks
-from .spider import crawl
+from .spider import crawl, landing_url
 
 log = logging.getLogger("webscan")
 
@@ -34,6 +34,7 @@ class ScanOptions:
     delay: float = 0.0
     render: bool = False
     respect_robots: bool = False
+    authorized: bool = False     # consent to send write methods (PUT/DELETE/CONNECT)
     cookie: str = ""
     login_url: str = ""
     login_data: str = ""
@@ -58,15 +59,22 @@ def run_scan(options: ScanOptions, progress: ProgressHook | None = None) -> Scan
     if options.user_agent:
         client_kwargs["user_agent"] = options.user_agent
     client = HttpClient(**client_kwargs)
+    client.bind_credentials(target)
 
-    _apply_auth(client, options, result)
+    applied = _apply_auth(client, options, target, result)
+    landing = landing_url(client, target, options.cookie, bool(options.extra_headers))
+    landing_port = default_port(landing).split("/")[0]
+    if landing_port not in result.ports:
+        result.ports.append(landing_port)
+    if applied and options.logged_in:
+        _check_logged_in(client, options, landing, result)
 
     def report(stage: str, done: int, total: int) -> None:
         if progress:
             progress(stage, done, total)
 
-    report("Crawling", 0, 1)
-    crawl_result = crawl(client, target, max_pages=options.max_pages, max_depth=options.max_depth,
+    report("Crawling", 0, 0)
+    crawl_result = crawl(client, landing, max_pages=max(1, options.max_pages), max_depth=options.max_depth,
                          render=options.render, respect_robots=options.respect_robots)
     if not crawl_result.pages:
         probe = client.get(target)
@@ -77,16 +85,16 @@ def run_scan(options: ScanOptions, progress: ProgressHook | None = None) -> Scan
         )
         return result
 
-    report("Inspecting TLS", 0, 1)
-    tls = tlsinfo.inspect(target, timeout=options.timeout)
+    report("Inspecting TLS", 0, 0)
+    tls = tlsinfo.inspect(landing, timeout=options.timeout)
 
     intel = Intel(offline=options.offline)
     context = ScanContext(
-        target=target,
+        target=landing,
         client=client,
         crawl=crawl_result,
         tls=tls,
-        shared={"intel": intel, "min_cvss": options.min_cvss},
+        shared={"intel": intel, "min_cvss": options.min_cvss, "authorized": options.authorized},
     )
 
     checks = all_checks()
@@ -136,7 +144,7 @@ def run_scan(options: ScanOptions, progress: ProgressHook | None = None) -> Scan
     return result
 
 
-def _apply_auth(client: HttpClient, options: ScanOptions, result: ScanResult) -> bool:
+def _apply_auth(client: HttpClient, options: ScanOptions, target: str, result: ScanResult) -> bool:
     """Apply cookie / header / form-login authentication before crawling.
 
     Cookies and extra headers are attached to the shared session so every
@@ -147,7 +155,7 @@ def _apply_auth(client: HttpClient, options: ScanOptions, result: ScanResult) ->
 
     applied = False
     if options.cookie:
-        client.set_cookie_string(options.cookie)
+        client.set_cookie_string(options.cookie, target)
         applied = True
     if options.extra_headers.get("Cookie") or options.extra_headers.get("Authorization"):
         applied = True
@@ -158,14 +166,16 @@ def _apply_auth(client: HttpClient, options: ScanOptions, result: ScanResult) ->
             applied = True
         else:
             result.errors.append(f"Login POST to {options.login_url} failed: {resp.error}")
-    if applied and options.logged_in:
-        probe = client.get(options.target, cache=False)
-        if probe.ok and options.logged_in not in probe.text:
-            result.errors.append(
-                "Authentication may have failed: the logged-in indicator "
-                f"'{options.logged_in}' was not found on the target after login.")
     result.authentication = applied
     return applied
+
+
+def _check_logged_in(client: HttpClient, options: ScanOptions, url: str, result: ScanResult) -> None:
+    probe = client.get(url, cache=False)
+    if probe.ok and options.logged_in not in probe.text:
+        result.errors.append(
+            "Authentication may have failed: the logged-in indicator "
+            f"'{options.logged_in}' was not found on the target after login.")
 
 
 def _run_check(spec, context: ScanContext, result: ScanResult) -> list:

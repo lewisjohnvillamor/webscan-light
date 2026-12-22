@@ -1,9 +1,7 @@
 """Web misconfiguration scanner: CORS, clickjacking, open redirect, host-header, CRLF."""
 from __future__ import annotations
 
-from urllib.parse import urlparse
-
-from webscan.core.http import HttpClient, normalize_target
+from webscan.core.http import HttpClient, default_port, normalize_target
 from webscan.core.models import Classification, Confidence, Finding, Severity, Table
 from webscan.core.toolreport import Section, ToolReport
 
@@ -26,12 +24,12 @@ def _misconfig(cwe):
       target_hint="URL", active=True,
       description="Test CORS, clickjacking, open redirect, host-header and CRLF-injection issues.")
 def run(target: str, options: ToolOptions) -> ToolReport:
-    base = normalize_target(target)
+    base = normalize_target(target, keep_query=True)
     report = ToolReport(tool="webmisc", tool_name="Web Misconfig Scanner", target=base)
     report.params = [("Target", base)]
     client = HttpClient(timeout=options.timeout, verify_tls=options.verify_tls, delay=options.delay,
-                        extra_headers={"Cookie": options.cookie} if options.cookie else None)
-    port = "443/tcp" if urlparse(base).scheme == "https" else "80/tcp"
+                        cookie=options.cookie, cookie_url=base)
+    port = default_port(base)
     checks: list[list[str]] = []
 
     root = client.get(base)
@@ -96,7 +94,8 @@ def run(target: str, options: ToolOptions) -> ToolReport:
         checks.append(["Host header", "OK", "not reflected"])
 
     # ---- Open redirect + CRLF (need parameters) ----
-    points = discover(client, base, max_pages=options.max_items or 8, max_depth=2, render=options.render)
+    points = discover(client, base, max_pages=options.max_items or 8, max_depth=2, render=options.render,
+                      cookie=options.cookie)
     redirect_hit = crlf_hit = False
     for pt in points:
         if pt.param.lower() in REDIRECT_PARAMS and not redirect_hit:
@@ -118,7 +117,7 @@ def run(target: str, options: ToolOptions) -> ToolReport:
                                                   owasp_2017=["A5 - Broken Access Control"],
                                                   owasp_2025=["A01 - Broken Access Control"])))
         if not crlf_hit:
-            method, url, data = pt.build("test%0d%0aX-Webscan-Injected:1")
+            method, url, data = pt.build("test\r\nX-Webscan-Injected: 1")
             resp = client.request(method, url, data=data, allow_redirects=False)
             if resp.header("X-Webscan-Injected") == "1":
                 crlf_hit = True

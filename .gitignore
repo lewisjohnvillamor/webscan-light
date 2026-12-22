@@ -11,3 +11,10 @@ htmlcov/
 webscan-*.html
 webscan-*.pdf
 webscan-*.json
+.ruff_cache/
+.env*
+*.db
+*.sqlite*
+# Headless Chromium profiles left by screenshot tooling
+docs/.c*/
+.claude/worktrees/

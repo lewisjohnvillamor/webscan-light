@@ -52,7 +52,7 @@ def test_tool_form_renders(client):
 
 
 def test_website_scan_flow(client, server):
-    resp = client.post("/tool/website", data={"target": server, "max_items": 4, "timeout": 8},
+    resp = client.post("/tool/website", data={"target": server, "max_items": 4, "timeout": 8, "offline": "true"},
                        follow_redirects=False)
     assert resp.status_code == 303
     job_id = resp.headers["location"].rsplit("/", 1)[-1]
@@ -66,7 +66,7 @@ def test_tool_flow_and_json(client, server):
     from urllib.parse import urlparse
     port = urlparse(server).port
     resp = client.post("/tool/ports", data={"target": "127.0.0.1", "ports": str(port),
-                                            "timeout": 3}, follow_redirects=False)
+                                            "timeout": 3, "authorized": "true"}, follow_redirects=False)
     job_id = resp.headers["location"].rsplit("/", 1)[-1]
     assert _wait(client, job_id) == "finished"
     payload = client.get(f"/job/{job_id}/report.json").json()
@@ -130,12 +130,14 @@ def test_recent_scan_is_reused(client, server, monkeypatch):
     monkeypatch.setenv("WEBSCAN_SCAN_TTL", "600")
     from urllib.parse import urlparse
     port = urlparse(server).port
-    r1 = client.post("/tool/ports", data={"target": "127.0.0.1", "ports": str(port), "timeout": 3},
+    r1 = client.post("/tool/ports", data={"target": "127.0.0.1", "ports": str(port), "timeout": 3,
+                                          "authorized": "true"},
                      follow_redirects=False)
     jid = r1.headers["location"].rsplit("/", 1)[-1]
     assert _wait(client, jid) == "finished"
     # a second identical scan should redirect to the stored result, not a new job
-    r2 = client.post("/tool/ports", data={"target": "127.0.0.1", "ports": str(port), "timeout": 3},
+    r2 = client.post("/tool/ports", data={"target": "127.0.0.1", "ports": str(port), "timeout": 3,
+                                          "authorized": "true"},
                      follow_redirects=False)
     assert r2.status_code == 303 and "/stored/" in r2.headers["location"]
     monkeypatch.setenv("WEBSCAN_SCAN_TTL", "0")
@@ -175,10 +177,62 @@ def test_security_headers_present(client):
     r = client.get("/health")
     assert r.headers.get("X-Content-Type-Options") == "nosniff"
     assert r.headers.get("X-Frame-Options") == "DENY"
-    assert r.headers.get("Referrer-Policy") == "no-referrer"
+    assert r.headers.get("Referrer-Policy") == "same-origin"
 
 
 def test_robots_disallows_indexing(client):
     r = client.get("/robots.txt")
     assert r.status_code == 200
     assert "Disallow: /" in r.text
+
+
+def test_job_report_csv_download(client):
+    r = client.post("/tool/ssl", data={"target": "example.com", "timeout": "5", "offline": "true"},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    job_id = r.headers["location"].split("/job/")[1]
+    assert _wait(client, job_id) == "finished"
+    csv = client.get(f"/job/{job_id}/report.csv")
+    assert csv.status_code == 200
+    assert csv.headers["content-type"].startswith("text/csv")
+    assert csv.text.startswith("target,")
+    assert "severity,confidence,title" in csv.text
+
+
+def test_login_token_field_is_password_type(monkeypatch):
+    monkeypatch.setenv("WEBSCAN_TOKEN", "a-test-token")
+    with TestClient(app) as c:
+        r = c.get("/login")
+        assert r.status_code == 200
+        assert 'type="password"' in r.text
+        assert 'autocomplete="current-password"' in r.text
+    monkeypatch.delenv("WEBSCAN_TOKEN", raising=False)
+
+
+def test_history_pdf_link_hidden_when_pdf_unavailable(client, monkeypatch):
+    # Ensure at least one stored scan exists.
+    r = client.post("/tool/ssl", data={"target": "example.com", "timeout": "5", "offline": "true"},
+                    follow_redirects=False)
+    job_id = r.headers["location"].split("/job/")[1]
+    assert _wait(client, job_id) == "finished"
+
+    from webscan.report import pdf as pdf_mod
+    monkeypatch.setattr(pdf_mod, "available", lambda: False)
+    r = client.get("/history")
+    assert r.status_code == 200
+    assert ".pdf\"" not in r.text
+
+    monkeypatch.setattr(pdf_mod, "available", lambda: True)
+    r = client.get("/history")
+    assert ".pdf\"" in r.text
+
+
+def test_authorization_checkbox_required_for_every_active_tool(client):
+    from webscan.tools.base import all_tools, load_tools
+    load_tools()
+    for spec in all_tools():
+        if not spec.active:
+            continue
+        r = client.get(f"/tool/{spec.id}")
+        assert r.status_code == 200
+        assert 'name="authorized" value="true" required' in r.text, spec.id

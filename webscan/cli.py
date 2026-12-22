@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
 from webscan import __version__
+from webscan.core.durations import format_duration, parse_duration
 from webscan.core.engine import ScanOptions, run_scan
 from webscan.core.models import ScanResult, Severity
 from webscan.core.registry import all_checks, load_checks
@@ -16,6 +19,8 @@ from webscan.report import csvout, jsonout, pdf, sarif
 from webscan.report import html as html_report
 
 SEVERITY_BY_NAME = {s.name.lower(): s for s in Severity}
+
+MAX_TERMINAL_ROWS = 40
 
 SEVERITY_STYLE = {
     Severity.CRITICAL: "bold white on red",
@@ -72,6 +77,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="extra request header; repeatable (e.g. a session cookie)")
     scan.add_argument("--cookie", default="", metavar="'a=b; c=d'",
                       help="authenticate with a cookie string (logged-in scanning)")
+    scan.add_argument("--authorized", action="store_true",
+                      help="you may test this target: also try the PUT, DELETE and CONNECT methods, "
+                           "which could change content")
     scan.add_argument("--login-url", default="", help="form-login URL to POST credentials to")
     scan.add_argument("--login-data", default="", metavar="'user=x&pass=y'",
                       help="form-login body (urlencoded) POSTed to --login-url")
@@ -117,10 +125,11 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--offline", action="store_true", help="skip online lookups")
     run_p.add_argument("--insecure", action="store_true", help="do not verify TLS")
     run_p.add_argument("--authorized", action="store_true",
-                       help="confirm you are permitted to actively test this target (xss, sqli)")
+                       help="confirm you are permitted to actively test this target (required by every active tool)")
     run_p.add_argument("--time-based", action="store_true", help="enable time-based SQLi probe")
     run_p.add_argument("--fail-on", choices=list(SEVERITY_BY_NAME), metavar="SEVERITY",
-                       help="exit 2 if a finding at or above this severity is found")
+                       help="exit 2 if a finding at or above this severity is found, "
+                            "1 if the tool was blocked from running")
     run_p.add_argument("-q", "--quiet", action="store_true")
 
     hist = subparsers.add_parser("history", help="list stored scans")
@@ -130,7 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
     sch = subparsers.add_parser("schedule", help="add a recurring scan")
     sch.add_argument("tool", help="tool id (or 'website')")
     sch.add_argument("target", help="URL, host or domain")
-    sch.add_argument("--every", default="1d", help="interval, e.g. 30m, 12h, 1d (default 1d)")
+    sch.add_argument("--every", default="1d", help="interval, e.g. 30m, 12h, 1d, 2w (default 1d)")
     sch.add_argument("--authorized", action="store_true", help="authorise active tools")
 
     subparsers.add_parser("schedules", help="list recurring scans").add_argument(
@@ -156,10 +165,23 @@ def _parse_headers(values: list[str]) -> dict[str, str]:
     return headers
 
 
-def _default_output(target: str, extension: str) -> Path:
-    host = urlparse(target if "://" in target else f"https://{target}").hostname or "scan"
+def _default_output(target: str, extension: str, prefix: str = "") -> Path:
+    try:
+        host = urlparse(target if "://" in target else f"https://{target}").hostname
+    except ValueError:
+        host = None
+    host = prefix + re.sub(r"[^\w.-]+", "-", host or "scan")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     return Path(f"webscan-{host}-{stamp}.{extension}")
+
+
+def _write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
 
 
 def cmd_list_tests() -> int:
@@ -207,24 +229,16 @@ def cmd_history(args: argparse.Namespace) -> int:
     return 0
 
 
-def _parse_duration(text: str) -> int:
-    text = (text or "").strip().lower()
-    units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-    if text and text[-1] in units and text[:-1].replace(".", "", 1).isdigit():
-        return max(60, int(float(text[:-1]) * units[text[-1]]))
-    return max(60, int(text)) if text.isdigit() else 86400
-
-
 def cmd_schedule(args: argparse.Namespace) -> int:
     from webscan.core import scheduler
     try:
-        entry = scheduler.add_schedule(args.tool, args.target, _parse_duration(args.every),
+        entry = scheduler.add_schedule(args.tool, args.target, parse_duration(args.every),
                                        {"authorized": args.authorized})
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"Scheduled {entry['tool_name']} on {entry['target']} every "
-          f"{args.every} (id {entry['id']}).")
+          f"{format_duration(entry['interval_seconds'])} (id {entry['id']}).")
     print("Run 'webscan scheduler' (or 'webscan serve') to execute due schedules.")
     return 0
 
@@ -232,6 +246,9 @@ def cmd_schedule(args: argparse.Namespace) -> int:
 def cmd_schedules(args: argparse.Namespace) -> int:
     from webscan.core import database
     if getattr(args, "remove", None):
+        if not database.get_schedule(args.remove):
+            print(f"error: no schedule with id '{args.remove}'", file=sys.stderr)
+            return 1
         database.delete_schedule(args.remove)
         print(f"Removed schedule {args.remove}.")
         return 0
@@ -239,11 +256,11 @@ def cmd_schedules(args: argparse.Namespace) -> int:
     if not rows:
         print("No schedules yet. Add one with 'webscan schedule <tool> <target> --every 1d'.")
         return 0
-    print(f"{'ID':<14}{'EVERY':<8}{'TOOL':<20}{'NEXT RUN':<18}TARGET")
+    print(f"{'ID':<14}{'EVERY':<9}{'TOOL':<20}{'NEXT RUN':<18}TARGET")
     for r in rows:
-        every = f"{r['interval_seconds'] // 3600}h" if r["interval_seconds"] >= 3600 else f"{r['interval_seconds'] // 60}m"  # noqa: E501
+        every = format_duration(r["interval_seconds"])
         nxt = (r["next_run"] or "")[:16].replace("T", " ")
-        print(f"{r['id']:<14}{every:<8}{r['tool_name'][:20]:<20}{nxt:<18}{r['target']}")
+        print(f"{r['id']:<14}{every:<9}{r['tool_name'][:20]:<20}{nxt:<18}{r['target']}")
     return 0
 
 
@@ -269,11 +286,12 @@ def cmd_update(args: argparse.Namespace) -> int:
     from webscan.intel.feeds import Intel
     intel = Intel()
     if args.kev or not args.software:
-        count = len(intel.kev_ids())
-        print(f"CISA KEV catalog refreshed: {count} entries cached.")
+        count = len(intel.kev_ids(refresh=True))
+        if not intel.errors:
+            print(f"CISA KEV catalog refreshed: {count} entries.")
         if args.kev:
-            return 0
-    total = 0
+            args.software = []
+    total = done = 0
     for pair in args.software:
         if "@" not in pair:
             print(f"skipping '{pair}' (expected vendor:product@version)", file=sys.stderr)
@@ -283,17 +301,18 @@ def cmd_update(args: argparse.Namespace) -> int:
         intel.enrich_epss(cves)
         intel.enrich_kev(cves)
         total += len(cves)
+        done += 1
         print(f"  {pair}: {len(cves)} CVEs cached")
     if args.software:
-        print(f"Done. {total} CVEs cached for {len(args.software)} products.")
+        print(f"Done. {total} CVEs cached for {_plural(done, 'product')}.")
     for error in intel.errors:
         print(f"note: {error}", file=sys.stderr)
-    return 0
+    return 1 if intel.errors or done < len(args.software) else 0
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    from webscan.report import generic
     from webscan.tools.base import ToolOptions, get_tool, load_tools
+    from webscan.tools.ports import parse_ports
     load_tools()
     spec = get_tool(args.tool)
     if not spec:
@@ -312,56 +331,74 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"  Running {spec.name} against {args.target} — only test systems you are "
               "authorised to.", file=sys.stderr)
 
-    report = spec.func(args.target, options)
-    if report.status == "Finished":
+    try:
+        if args.ports and not parse_ports(args.ports):
+            raise ValueError(f"invalid --ports value: {args.ports}")
+        report = spec.func(args.target, options)
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if report.status in ("Finished", "Partial"):
         try:
             from webscan.core import history
             history.record(report)
         except Exception:  # noqa: BLE001
             pass  # nosec B110: history persistence is best-effort
 
+    try:
+        _emit_tool(report, spec.id, args)
+    except BrokenPipeError:
+        raise
+    except OSError as exc:
+        print(f"error: could not write the report: {exc}", file=sys.stderr)
+        return 1
+    return _tool_exit(report, args)
+
+
+def _emit_tool(report, tool_id: str, args: argparse.Namespace) -> None:
+    from webscan.report import generic
     fmt = args.format
     if fmt == "terminal":
         _print_tool_terminal(report)
+        return
+    if args.output:
+        output = Path(args.output)
+    elif fmt in ("json", "csv") and not sys.stdout.isatty():
+        if fmt == "csv":
+            print(csvout.render_csv(report), end="")
+        else:
+            print(generic.render_json(report))
+        return
     else:
-        extension = {"html": "html", "pdf": "pdf", "json": "json", "csv": "csv"}[fmt]
-        if args.output:
-            output = Path(args.output)
-        elif fmt in ("json", "csv") and not sys.stdout.isatty():
-            if fmt == "csv":
-                print(csvout.render_csv(report), end="")
-            else:
-                print(generic.render_json(report))
-            return _tool_exit(report, args)
-        else:
-            output = _default_output(f"{spec.id}-{report.target}", extension)
-        if fmt == "html":
-            generic.write(report, output)
-        elif fmt == "json":
-            output.write_text(generic.render_json(report), encoding="utf-8")
-        elif fmt == "csv":
-            output.write_text(csvout.render_csv(report), encoding="utf-8")
-        else:
-            try:
-                pdf.html_to_pdf(generic.render(report), output)
-            except pdf.PdfUnavailable as exc:
-                print(f"error: {exc}", file=sys.stderr)
-                fallback = output.with_suffix(".html")
-                generic.write(report, fallback)
-                print(f"wrote HTML instead: {fallback}", file=sys.stderr)
-                return _tool_exit(report, args)
-        print(f"report written to {output}")
-        if args.open_report:
-            _open(output)
-    return _tool_exit(report, args)
+        output = _default_output(report.target, fmt, prefix=f"{tool_id}-")
+
+    if fmt == "html":
+        generic.write(report, output)
+    elif fmt == "json":
+        _write_text(output, generic.render_json(report))
+    elif fmt == "csv":
+        _write_text(output, csvout.render_csv(report))
+    else:
+        try:
+            pdf.html_to_pdf(generic.render(report), output)
+        except pdf.PdfUnavailable as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            fallback = output.with_suffix(".html")
+            generic.write(report, fallback)
+            print(f"wrote HTML instead: {fallback}", file=sys.stderr)
+            return
+    print(f"report written to {output}")
+    if args.open_report:
+        _open(output)
 
 
 def _tool_exit(report, args) -> int:
     if report.status in ("Failed", "Blocked"):
         for error in report.errors:
             print(f"note: {error}", file=sys.stderr)
-        return 1 if report.status == "Failed" else 0
-    if getattr(args, "fail_on", None):
+        # A blocked tool tested nothing, so it must not pass a --fail-on gate.
+        return 1 if report.status == "Failed" or args.fail_on else 0
+    if args.fail_on:
         threshold = SEVERITY_BY_NAME[args.fail_on]
         if any(f.severity >= threshold for f in report.findings):
             return 2
@@ -371,41 +408,46 @@ def _tool_exit(report, args) -> int:
 def _print_tool_terminal(report) -> None:
     try:
         from rich.console import Console
+        from rich.markup import escape
         from rich.table import Table as RichTable
     except ImportError:
         print(f"\n{report.tool_name} — {report.target}  [{report.status}]")
         for f in report.sorted_findings:
             print(f"  [{f.severity.label.upper()}] {f.title}")
         return
-    console = Console()
+    # Everything taken from a scan is escaped: it may contain [markup].
+    console = Console(emoji=False)
     console.print()
-    console.rule(f"[bold]{report.tool_name}[/] · {report.target}")
+    console.rule(f"[bold]{report.tool_name}[/] · {escape(report.target)}")
     style = SEVERITY_STYLE[report.overall_risk]
     console.print(f"  Overall risk: [{style}]{report.overall_risk.label}[/]  "
-                  f"· {len(report.findings)} findings · {report.duration_seconds}s\n")
+                  f"· {_plural(len(report.findings), 'finding')} · {report.duration_seconds}s\n")
     for section in report.sections:
         if section.table and section.table.rows:
-            table = RichTable(title=section.title, title_justify="left", header_style="bold",
+            table = RichTable(title=escape(section.title), title_justify="left", header_style="bold",
                               show_lines=False)
             for column in section.table.columns:
-                table.add_column(column)
-            for row in section.table.rows[:40]:
-                table.add_row(*[str(c)[:80] for c in row])
+                table.add_column(escape(column))
+            for row in section.table.rows[:MAX_TERMINAL_ROWS]:
+                table.add_row(*[escape(str(c)[:80]) for c in row])
             console.print(table)
+            hidden = len(section.table.rows) - MAX_TERMINAL_ROWS
+            if hidden > 0:
+                console.print(f"  … {_plural(hidden, 'more row')}; use -f html, json or pdf for all of them.")
         elif section.kv:
-            console.print(f"[bold]{section.title}[/]")
+            console.print(f"[bold]{escape(section.title)}[/]")
             for k, v in section.kv:
-                console.print(f"  {k}: {v}")
+                console.print(escape(f"  {k}: {v}"))
         console.print()
     if report.findings:
         table = RichTable(title="Findings", title_justify="left", header_style="bold")
         table.add_column("Risk", no_wrap=True)
         table.add_column("Finding")
         for f in report.sorted_findings:
-            table.add_row(f"[{SEVERITY_STYLE[f.severity]}]{f.severity.label}[/]", f.title)
+            table.add_row(f"[{SEVERITY_STYLE[f.severity]}]{f.severity.label}[/]", escape(f.title))
         console.print(table)
     for error in report.errors:
-        console.print(f"  [yellow]note:[/] {error}")
+        console.print(f"  [yellow]note:[/] {escape(error)}")
     console.print()
 
 
@@ -424,12 +466,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
             print("note: --reload needs watchfiles (pip install watchfiles); starting without it",
                   file=sys.stderr)
             reload = False
-    import os
     exposed = args.host not in ("127.0.0.1", "localhost", "::1")
     if exposed and not os.environ.get("WEBSCAN_TOKEN", "").strip():
-        print("WARNING: binding to a non-loopback address without WEBSCAN_TOKEN set.\n"
-              "         Anyone who can reach this port can drive scans from your server.\n"
-              "         Set WEBSCAN_TOKEN=<secret> to require authentication.", file=sys.stderr)
+        if os.environ.get("WEBSCAN_NO_AUTH", "").lower() in ("1", "true", "yes", "on"):
+            print("WARNING: WEBSCAN_NO_AUTH is set. Anyone who can reach this port can drive scans "
+                  "from your server.", file=sys.stderr)
+        else:
+            import secrets
+            os.environ["WEBSCAN_TOKEN"] = secrets.token_urlsafe(24)
+            print("No WEBSCAN_TOKEN set for a non-loopback address, so one was generated for this run:\n\n"
+                  f"    {os.environ['WEBSCAN_TOKEN']}\n\n"
+                  "Use it to sign in. Set WEBSCAN_TOKEN=<secret> to keep the same one across restarts.",
+                  file=sys.stderr)
     if exposed and os.environ.get("WEBSCAN_ALLOW_PRIVATE", "").lower() in ("1", "true", "yes", "on"):
         print("WARNING: WEBSCAN_ALLOW_PRIVATE is on and the server is exposed — targets may "
               "include your internal network.", file=sys.stderr)
@@ -462,9 +510,17 @@ def cmd_scan(args: argparse.Namespace) -> int:
         logged_in=args.logged_in,
         user_agent=args.user_agent,
         extra_headers=_parse_headers(args.header),
+        authorized=args.authorized,
         only=[i.strip() for i in args.only.split(",") if i.strip()],
         skip=[i.strip() for i in args.skip.split(",") if i.strip()],
     )
+
+    load_checks()
+    unknown = {*options.only, *options.skip} - {spec.test_id for spec in all_checks()}
+    if unknown:
+        print(f"error: unknown test id(s): {', '.join(sorted(unknown))}. "
+              "Run 'webscan list-tests' to list them.", file=sys.stderr)
+        return 1
 
     progress = None if args.quiet else _make_progress()
     try:
@@ -476,13 +532,20 @@ def cmd_scan(args: argparse.Namespace) -> int:
         if progress:
             progress("done", 0, 0)
 
-    try:
-        from webscan.core import history
-        history.record(result)
-    except Exception:  # noqa: BLE001
-        pass  # nosec B110: history persistence is best-effort
+    if result.status == "Finished":
+        try:
+            from webscan.core import history
+            history.record(result)
+        except Exception:  # noqa: BLE001
+            pass  # nosec B110: history persistence is best-effort
 
-    _emit(result, args)
+    try:
+        _emit(result, args)
+    except BrokenPipeError:
+        raise
+    except OSError as exc:
+        print(f"error: could not write the report: {exc}", file=sys.stderr)
+        return 1
 
     if result.status == "Failed":
         for error in result.errors:
@@ -497,7 +560,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 def _make_progress():
     """A one-line progress indicator that stays quiet when not on a terminal."""
-    state = {"last": 0}
+    state = {"last": None}
     is_tty = sys.stderr.isatty()
 
     def progress(stage: str, done: int, total: int) -> None:
@@ -545,7 +608,7 @@ def _emit(result: ScanResult, args: argparse.Namespace) -> None:
     elif fmt == "sarif":
         sarif.write(result, output)
     elif fmt == "csv":
-        output.write_text(csvout.render_csv(result), encoding="utf-8")
+        _write_text(output, csvout.render_csv(result))
     else:
         try:
             pdf.write(result, output, include_exchanges=args.include_exchanges)
@@ -574,15 +637,17 @@ def _open(path: Path) -> None:
 def _print_terminal(result: ScanResult) -> None:
     try:
         from rich.console import Console
+        from rich.markup import escape
         from rich.table import Table as RichTable
     except ImportError:
         _print_plain(result)
         return
 
-    console = Console()
+    # Everything taken from a scan is escaped: it may contain [markup].
+    console = Console(emoji=False)
     console.print()
     console.rule(f"[bold]Website Vulnerability Scanner Report ({result.scan_type})")
-    console.print(f"  [bold]{result.target}[/]\n")
+    console.print(f"  [bold]{escape(result.target)}[/]\n")
 
     summary = RichTable.grid(padding=(0, 3))
     summary.add_column()
@@ -609,7 +674,7 @@ def _print_terminal(result: ScanResult) -> None:
         for finding in result.sorted_findings:
             table.add_row(
                 f"[{SEVERITY_STYLE[finding.severity]}]{finding.severity.label}[/]",
-                finding.title,
+                escape(finding.title),
                 finding.confidence.value.title(),
             )
         console.print(table)
@@ -617,11 +682,13 @@ def _print_terminal(result: ScanResult) -> None:
             "\n  Run with [bold]-f html -o report.html[/] for the full report "
             "with evidence, recommendations and references."
         )
+    elif result.status == "Failed":
+        console.print("\n  [bold red]Scan failed: the target was not assessed.[/]")
     else:
         console.print("\n  [green]No issues identified.[/]")
 
     for error in result.errors:
-        console.print(f"  [yellow]note:[/] {error}")
+        console.print(f"  [yellow]note:[/] {escape(error)}")
     console.print()
 
 
@@ -644,6 +711,18 @@ def _print_plain(result: ScanResult) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    try:
+        code = _dispatch(args)
+        sys.stdout.flush()  # surface a closed pipe here, not during interpreter shutdown
+        return code
+    except BrokenPipeError:
+        # The reader (e.g. head) closed the pipe. Point stdout elsewhere so the
+        # flush at exit does not fail again.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "scan":
         return cmd_scan(args)
     if args.command == "serve":

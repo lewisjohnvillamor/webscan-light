@@ -87,38 +87,38 @@ and testing suite. Run `webscan tools` to list them.
 | --- | --- | --- |
 | Website Recon | `recon` | DNS records, WHOIS/RDAP, HTTP headers and server tech at a glance |
 | SSL/TLS Scanner | `ssl` | Certificate, protocol matrix (TLS 1.0-1.3), weak-cipher and expiry checks |
-| Port Scanner | `ports` | TCP connect scan with service/banner fingerprinting |
-| Network Scanner | `network` | Host discovery + port sweep across a CIDR or range |
+| Port Scanner | `ports` | TCP connect scan with service/banner fingerprinting *(needs `--authorized`)* |
+| Network Scanner | `network` | Host discovery + port sweep across a CIDR or range *(needs `--authorized`)* |
 | Subdomain Finder | `subdomains` | crt.sh certificate-transparency + DNS brute force |
-| Virtual Host Finder | `vhosts` | Name-based vhosts served by one IP, via Host-header probing |
-| URL Fuzzer | `urlfuzzer` | Brute-force hidden directories and files |
+| Virtual Host Finder | `vhosts` | Name-based vhosts served by one IP, via Host-header probing *(needs `--authorized`)* |
+| URL Fuzzer | `urlfuzzer` | Brute-force hidden directories and files *(needs `--authorized`)* |
 | Google Hacking | `dorks` | Generate ready-to-run Google dork queries |
 | Subdomain Takeover | `takeover` | Dangling CNAMEs pointing at unclaimed cloud resources |
-| API Scanner | `api` | OpenAPI/Swagger discovery and GraphQL introspection |
+| API Scanner | `api` | OpenAPI/Swagger discovery and GraphQL introspection *(needs `--authorized`)* |
 | XSS Detector | `xss` | Active reflected-XSS probing with a safe PoC *(needs `--authorized`)* |
 | SQLi Detector | `sqli` | Error/boolean/time-based SQLi detection *(needs `--authorized`)* |
 | DNS & Email Security | `dnsemail` | SPF, DKIM, DMARC, CAA, DNSSEC, MTA-STS and zone-transfer (AXFR) checks |
 | Dependency Scanner | `deps` | Known-vulnerable dependencies via OSV.dev (PyPI, npm, Go, Cargo, …) |
-| Web Misconfig Scanner | `webmisc` | CORS, clickjacking, open redirect, host-header and CRLF injection |
-| Cloud Storage Exposure | `cloud` | Public S3/GCS/Azure buckets guessed from the domain |
+| Web Misconfig Scanner | `webmisc` | CORS, clickjacking, open redirect, host-header and CRLF injection *(needs `--authorized`)* |
+| Cloud Storage Exposure | `cloud` | Public S3/GCS/Azure buckets guessed from the domain *(needs `--authorized`)* |
 | Secrets Scanner | `secrets` | Hard-coded credentials/keys/tokens in a local codebase |
 | Code Security Scan | `code` | Point it at a folder (CLI) or upload a project `.zip` (web UI): supply-chain / npm-poisoning, SAST, IaC & secrets in one report |
 | Typosquat Monitor | `typosquat` | Registered, live look-alike domains (brand protection) |
-| Attack Surface Monitor | `asm` | Inventory subdomains/ports/TLS/DNS (+ host screenshots with `--render`); schedule it for change alerts |
+| Attack Surface Monitor | `asm` | Inventory subdomains/ports/TLS/DNS (port scan needs `--authorized`; + host screenshots with `--render`); schedule it for change alerts |
 | SSTI Detector | `ssti` | Server-side template injection (7*7=49 probe) *(needs `--authorized`)* |
 | Command Injection | `cmdi` | OS command injection, output + time based *(needs `--authorized`)* |
 | LFI / Path Traversal | `lfi` | Local file inclusion / path traversal *(needs `--authorized`)* |
 | Stored XSS Detector | `storedxss` | Submit markers via forms, detect persistent XSS on re-crawl *(needs `--authorized`)* |
-| Sniper | `sniper` | Runs recon + detection tools and aggregates findings into one report |
+| Sniper | `sniper` | Runs recon + detection tools and aggregates findings into one report *(needs `--authorized`)* |
 | Nuclei (templates) | `nuclei` | Template-based scanning via the external [nuclei](https://github.com/projectdiscovery/nuclei) engine *(optional; needs `--authorized`)* |
 | Nmap (service scan) | `nmapscan` | Deep port + service/version detection via external `nmap` *(optional; needs `--authorized`)* |
 
 ```bash
 webscan run ssl example.com
-webscan run ports example.com --ports top1000
+webscan run ports example.com --ports top1000 --authorized
 webscan run subdomains example.com -f html -o subs.html
 webscan run sqli "https://example.com/item?id=1" --authorized
-webscan run sniper example.com -f pdf -o sniper.pdf
+webscan run sniper example.com -f pdf -o sniper.pdf --authorized
 webscan run deps ./my-project           # scan a codebase's dependencies
 webscan run secrets ./my-project        # find hard-coded secrets
 webscan run code ./my-project           # full code scan: supply-chain + SAST + IaC + secrets
@@ -128,10 +128,11 @@ webscan run asm example.com             # attack-surface inventory
 
 Website scans also get a **security grade (A-F)** with a shareable SVG badge
 (`/report/<id>/badge.svg`) and a **compliance mapping** view
-(`/report/<id>/compliance`) that ties findings to OWASP Top 10, PCI-DSS and ASVS.
+(`/report/<id>/compliance`) that ties findings to OWASP Top 10, PCI-DSS v3.2.1 and ASVS 4.0.
 
-**Active tools send requests to the target.** `xss`, `sqli`, `ssti`, `cmdi`,
-`lfi`, `storedxss`, `sniper`, `nuclei` and `nmapscan` are gated: they refuse to
+**Active tools send requests to the target.** `ports`, `network`, `vhosts`,
+`urlfuzzer`, `api`, `webmisc`, `cloud`, `xss`, `sqli`, `ssti`, `cmdi`, `lfi`,
+`storedxss`, `sniper`, `nuclei` and `nmapscan` are gated: they refuse to
 run without `--authorized` (CLI) or the authorization checkbox (web UI). The Sniper aggregator is a discovery-and-detection tool only
 — it never delivers exploit payloads, obtains shells, or reads the target
 filesystem.
@@ -166,9 +167,14 @@ get both pre-installed (nmap + nuclei with templates baked in), use the **full**
 image:
 
 ```bash
-docker run -d -p 127.0.0.1:8000:8000 ghcr.io/lewisjohnvillamor/webscan-light:latest-full
+docker run -d -p 127.0.0.1:8000:8000 -e WEBSCAN_TOKEN=$(openssl rand -hex 16) \
+  -e WEBSCAN_ALLOW_UNGUARDED_ENGINES=1 ghcr.io/lewisjohnvillamor/webscan-light:latest-full
 # or build it: docker build -f Dockerfile.full -t webscan-light:full .
 ```
+
+nuclei and Chromium page rendering make their own connections, which the
+[SSRF scope guard](#ssrf-scope-guard) cannot check, so the web UI only offers
+them when `WEBSCAN_ALLOW_UNGUARDED_ENGINES=1` is set. The CLI always can.
 
 nmap's licence (NPSL) restricts redistribution, so the full image installs it
 from Debian's package repository rather than vendoring it; nuclei is MIT.
@@ -185,7 +191,8 @@ webscan update f5:nginx@1.18.0 php:php@8.2  # pre-warm CVEs for your stack
 ```
 
 Run it from cron/systemd nightly. NVD is the source of truth and updates
-continuously; if you never refresh you keep working from the last fetch.
+continuously. A scan refetches entries older than 24h; `--offline` scans use
+whatever was fetched last, however old.
 
 ### HTTP request logger
 
@@ -228,15 +235,17 @@ Useful options:
 | Option | Purpose |
 | --- | --- |
 | `--max-pages N`, `--max-depth N` | Crawl budget (default 15 pages, depth 2) |
-| `--only IDS`, `--skip IDS` | Run or exclude specific tests by id |
+| `--only IDS`, `--skip IDS` | Run or exclude specific tests by id (an unknown id is an error) |
 | `--min-cvss N` | Drop CVEs below a CVSS score |
 | `--offline` | Use only cached CVE/EPSS/KEV data; no outbound API calls |
 | `-H 'Cookie: session=…'` | Extra request headers, e.g. to scan behind a login |
+| `--authorized` | You may test this target: also try PUT, DELETE and CONNECT, which could change content |
 | `--insecure` | Do not verify the target's TLS certificate |
 | `--include-exchanges` | Embed raw request/response pairs in HTML and PDF |
 | `--fail-on high` | Exit 2 when a finding at or above that severity exists — for CI |
 
-Exit codes: `0` clean, `1` scan error, `2` `--fail-on` threshold met.
+Exit codes: `0` clean, `1` scan error, bad input, unwritable output, or (with
+`--fail-on`) a tool that was blocked from running, `2` `--fail-on` threshold met.
 
 ## Web UI
 
@@ -271,6 +280,7 @@ Or build locally with compose:
 
 ```bash
 docker compose up -d          # UI on http://127.0.0.1:8000
+docker compose logs webscan   # shows the sign-in token, if you did not set WEBSCAN_TOKEN
 docker compose run --rm webscan scan example.com -f json
 ```
 
@@ -313,8 +323,8 @@ never Critical.
 
 ### Authentication
 
-The web UI is unauthenticated by default (intended for `127.0.0.1`). When you
-expose it, set an access token:
+On `127.0.0.1` the web UI needs no sign-in. On any other address it needs a
+token: set your own, or `serve` generates one at startup and prints it.
 
 ```bash
 WEBSCAN_TOKEN=$(openssl rand -hex 16) webscan serve --host 0.0.0.0
@@ -322,14 +332,20 @@ WEBSCAN_TOKEN=$(openssl rand -hex 16) webscan serve --host 0.0.0.0
 
 Browsers sign in at `/login`; automation sends `Authorization: Bearer <token>`
 (or `X-Webscan-Token`). `/health` and the request-logger capture URLs stay
-public. `serve` warns if you bind to a non-loopback address without a token.
+public. `WEBSCAN_NO_AUTH=1` turns the token requirement off, for when something in
+front of the UI already authenticates.
+
+Without a token, the UI only answers to an IP address or `localhost`, so that
+another website cannot reach it through a DNS name; add names with
+`WEBSCAN_ALLOWED_HOSTS=scanner.lan`. Form posts from other sites are always refused.
 
 ### SSRF scope guard
 
 Because the server fetches whatever target a caller names, the web UI blocks
 targets that resolve to loopback, private, link-local, reserved or cloud-metadata
-addresses (every resolved IP is checked, defeating DNS-rebinding). To scan your
-own internal network on purpose, opt in:
+addresses. The check is repeated on every connection the server opens, so it also
+covers redirects, DNS changes, hosts found during a scan, and scheduled re-runs.
+To scan your own internal network on purpose, opt in:
 
 ```bash
 WEBSCAN_ALLOW_PRIVATE=1 webscan serve
@@ -358,6 +374,7 @@ appears versus the previous run.
 ```bash
 webscan schedule website https://example.com --every 1d
 webscan schedule ssl example.com --every 12h
+webscan schedule ssl example.com --every 1h30m   # s, m, h, d or w
 webscan schedules                       # list
 webscan scheduler                       # run the loop headless (no UI)
 ```
@@ -379,7 +396,10 @@ Scans still run and are stored even with no alert channel configured.
 | `WEBSCAN_NVD_API_KEY` | NVD API key, for a higher rate limit |
 | `WEBSCAN_CACHE_DIR` | Cache location (default `~/.cache/webscan-light`) |
 | `WEBSCAN_CHROME` | Path to Chrome/Chromium for PDF export |
-| `WEBSCAN_TOKEN` | Require this token to use the web UI/API |
+| `WEBSCAN_TOKEN` | Require this token to use the web UI/API (generated if unset on a non-loopback address) |
+| `WEBSCAN_NO_AUTH` | Set to 1 to serve a non-loopback address without a token |
+| `WEBSCAN_ALLOWED_HOSTS` | Host names the UI may be opened under (comma-separated) |
+| `WEBSCAN_ALLOW_UNGUARDED_ENGINES` | Set to 1 to allow nuclei and page rendering in the web UI |
 | `WEBSCAN_ALLOW_PRIVATE` | Permit scanning private/internal targets from the web UI |
 | `WEBSCAN_DATA_DIR` / `WEBSCAN_DB` | Where scan history is stored |
 | `WEBSCAN_WEBHOOK_URL`, `WEBSCAN_SMTP_*` | New-finding alert channels |
@@ -392,11 +412,10 @@ HTML report instead and tells you — every other format works without it.
 
 ## Exposure
 
-The web UI has **no authentication**, and anyone who can reach it can make your
-server issue HTTP requests to any address they name — including hosts on your
-internal network. Keep it on loopback, or put it behind a reverse proxy that
-authenticates, and restrict egress. `--host 0.0.0.0` is for trusted networks
-only.
+Anyone who can use the web UI can make your server send requests to any public
+address, and to internal ones if `WEBSCAN_ALLOW_PRIVATE` is on. Keep it on
+loopback, or use a strong `WEBSCAN_TOKEN` over HTTPS (a reverse proxy), and
+restrict the server's outbound network access.
 
 ## Extending it
 
@@ -444,8 +463,8 @@ misuse.
 
 webscan-light avoids hammering targets and public APIs:
 
-- **Scan reuse** — the web UI serves a recent identical scan (same tool + target
-  within `WEBSCAN_SCAN_TTL`, default 600s) instead of re-running; tick *Force
+- **Scan reuse** — the web UI serves a recent identical scan (same tool, target
+  and settings within `WEBSCAN_SCAN_TTL`, default 600s) instead of re-running; tick *Force
   fresh scan* to override. Set `WEBSCAN_SCAN_TTL=0` to disable.
 - **Vulnerability data** — NVD/EPSS/CISA-KEV and OSV results are cached on disk
   for 24h; `--offline` uses only the cache. DNS lookups are memoised per run.

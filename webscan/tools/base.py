@@ -5,10 +5,35 @@ ToolReport. Tools register metadata so the CLI and web UI can list them.
 """
 from __future__ import annotations
 
+import functools
+import ipaddress
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 from webscan.core.toolreport import ToolReport
+
+
+def split_target(target: str) -> tuple[str, int | None]:
+    """(host, explicit port) of a URL, host[:port][/path] or IP literal; ValueError on a bad port."""
+    target = target.strip()
+    try:
+        return str(ipaddress.ip_address(target.strip("[]"))), None  # a bare IPv6 address is all colons
+    except ValueError:
+        pass
+    parsed = urlparse(target if "://" in target else "//" + target)
+    return (parsed.hostname or "").rstrip("."), parsed.port
+
+
+def target_host(target: str) -> str:
+    try:
+        return split_target(target)[0]
+    except ValueError:
+        try:
+            return (urlparse(target if "://" in target else "//" + target).hostname or "").rstrip(".")
+        except ValueError:
+            return ""
+
 
 ToolFunc = Callable[[str, "ToolOptions"], ToolReport]
 
@@ -48,13 +73,33 @@ class ToolSpec:
 _REGISTRY: dict[str, ToolSpec] = {}
 
 
+BLOCKED_MESSAGE = ("Active testing is disabled. Re-run with --authorized (CLI) or tick the "
+                   "authorization box (UI) to confirm you are permitted to test this target.")
+
+
+def _require_authorization(spec: ToolSpec, func: ToolFunc) -> ToolFunc:
+    @functools.wraps(func)
+    def guarded(target: str, options: ToolOptions) -> ToolReport:
+        if not options.authorized:
+            report = ToolReport(tool=spec.id, tool_name=spec.name, target=target)
+            report.errors.append(BLOCKED_MESSAGE)
+            return report.finish("Blocked")
+        return func(target, options)
+
+    return guarded
+
+
 def tool(**meta) -> Callable[[ToolFunc], ToolFunc]:
+    # Active tools are wrapped so consent is enforced at every entry point
+    # (CLI, web, scheduler, other tools calling run() directly), not just the UI.
     def decorator(func: ToolFunc) -> ToolFunc:
         spec = ToolSpec(func=func, **meta)
         if spec.id in _REGISTRY:
             raise ValueError(f"duplicate tool id: {spec.id}")
+        if spec.active:
+            spec.func = _require_authorization(spec, func)
         _REGISTRY[spec.id] = spec
-        return func
+        return spec.func
 
     return decorator
 
