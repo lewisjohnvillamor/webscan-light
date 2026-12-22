@@ -67,7 +67,7 @@ def run_scan(options: ScanOptions, progress: ProgressHook | None = None) -> Scan
         if progress:
             progress(stage, done, total)
 
-    report("Crawling", 0, 1)
+    report("Crawling", 0, 0)
     crawl_result = crawl(client, target, max_pages=options.max_pages, max_depth=options.max_depth,
                          render=options.render, respect_robots=options.respect_robots)
     if not crawl_result.pages:
@@ -79,7 +79,7 @@ def run_scan(options: ScanOptions, progress: ProgressHook | None = None) -> Scan
         )
         return result
 
-    report("Inspecting TLS", 0, 1)
+    report("Inspecting TLS", 0, 0)
     tls = tlsinfo.inspect(target, timeout=options.timeout)
 
     intel = Intel(offline=options.offline)

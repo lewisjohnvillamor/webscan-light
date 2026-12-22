@@ -167,9 +167,14 @@ get both pre-installed (nmap + nuclei with templates baked in), use the **full**
 image:
 
 ```bash
-docker run -d -p 127.0.0.1:8000:8000 ghcr.io/lewisjohnvillamor/webscan-light:latest-full
+docker run -d -p 127.0.0.1:8000:8000 -e WEBSCAN_TOKEN=$(openssl rand -hex 16) \
+  -e WEBSCAN_ALLOW_UNGUARDED_ENGINES=1 ghcr.io/lewisjohnvillamor/webscan-light:latest-full
 # or build it: docker build -f Dockerfile.full -t webscan-light:full .
 ```
+
+nuclei and Chromium page rendering make their own connections, which the
+[SSRF scope guard](#ssrf-scope-guard) cannot check, so the web UI only offers
+them when `WEBSCAN_ALLOW_UNGUARDED_ENGINES=1` is set. The CLI always can.
 
 nmap's licence (NPSL) restricts redistribution, so the full image installs it
 from Debian's package repository rather than vendoring it; nuclei is MIT.
@@ -233,6 +238,7 @@ Useful options:
 | `--min-cvss N` | Drop CVEs below a CVSS score |
 | `--offline` | Use only cached CVE/EPSS/KEV data; no outbound API calls |
 | `-H 'Cookie: session=…'` | Extra request headers, e.g. to scan behind a login |
+| `--authorized` | You may test this target: also try PUT, DELETE and CONNECT, which could change content |
 | `--insecure` | Do not verify the target's TLS certificate |
 | `--include-exchanges` | Embed raw request/response pairs in HTML and PDF |
 | `--fail-on high` | Exit 2 when a finding at or above that severity exists — for CI |
@@ -272,6 +278,7 @@ Or build locally with compose:
 
 ```bash
 docker compose up -d          # UI on http://127.0.0.1:8000
+docker compose logs webscan   # shows the sign-in token, if you did not set WEBSCAN_TOKEN
 docker compose run --rm webscan scan example.com -f json
 ```
 
@@ -314,8 +321,8 @@ never Critical.
 
 ### Authentication
 
-The web UI is unauthenticated by default (intended for `127.0.0.1`). When you
-expose it, set an access token:
+On `127.0.0.1` the web UI needs no sign-in. On any other address it needs a
+token: set your own, or `serve` generates one at startup and prints it.
 
 ```bash
 WEBSCAN_TOKEN=$(openssl rand -hex 16) webscan serve --host 0.0.0.0
@@ -323,14 +330,20 @@ WEBSCAN_TOKEN=$(openssl rand -hex 16) webscan serve --host 0.0.0.0
 
 Browsers sign in at `/login`; automation sends `Authorization: Bearer <token>`
 (or `X-Webscan-Token`). `/health` and the request-logger capture URLs stay
-public. `serve` warns if you bind to a non-loopback address without a token.
+public. `WEBSCAN_NO_AUTH=1` turns the token requirement off, for when something in
+front of the UI already authenticates.
+
+Without a token, the UI only answers to an IP address or `localhost`, so that
+another website cannot reach it through a DNS name; add names with
+`WEBSCAN_ALLOWED_HOSTS=scanner.lan`. Form posts from other sites are always refused.
 
 ### SSRF scope guard
 
 Because the server fetches whatever target a caller names, the web UI blocks
 targets that resolve to loopback, private, link-local, reserved or cloud-metadata
-addresses (every resolved IP is checked, defeating DNS-rebinding). To scan your
-own internal network on purpose, opt in:
+addresses. The check is repeated on every connection the server opens, so it also
+covers redirects, DNS changes, hosts found during a scan, and scheduled re-runs.
+To scan your own internal network on purpose, opt in:
 
 ```bash
 WEBSCAN_ALLOW_PRIVATE=1 webscan serve
@@ -380,7 +393,10 @@ Scans still run and are stored even with no alert channel configured.
 | `WEBSCAN_NVD_API_KEY` | NVD API key, for a higher rate limit |
 | `WEBSCAN_CACHE_DIR` | Cache location (default `~/.cache/webscan-light`) |
 | `WEBSCAN_CHROME` | Path to Chrome/Chromium for PDF export |
-| `WEBSCAN_TOKEN` | Require this token to use the web UI/API |
+| `WEBSCAN_TOKEN` | Require this token to use the web UI/API (generated if unset on a non-loopback address) |
+| `WEBSCAN_NO_AUTH` | Set to 1 to serve a non-loopback address without a token |
+| `WEBSCAN_ALLOWED_HOSTS` | Host names the UI may be opened under (comma-separated) |
+| `WEBSCAN_ALLOW_UNGUARDED_ENGINES` | Set to 1 to allow nuclei and page rendering in the web UI |
 | `WEBSCAN_ALLOW_PRIVATE` | Permit scanning private/internal targets from the web UI |
 | `WEBSCAN_DATA_DIR` / `WEBSCAN_DB` | Where scan history is stored |
 | `WEBSCAN_WEBHOOK_URL`, `WEBSCAN_SMTP_*` | New-finding alert channels |
@@ -393,11 +409,10 @@ HTML report instead and tells you — every other format works without it.
 
 ## Exposure
 
-The web UI has **no authentication**, and anyone who can reach it can make your
-server issue HTTP requests to any address they name — including hosts on your
-internal network. Keep it on loopback, or put it behind a reverse proxy that
-authenticates, and restrict egress. `--host 0.0.0.0` is for trusted networks
-only.
+Anyone who can use the web UI can make your server send requests to any public
+address, and to internal ones if `WEBSCAN_ALLOW_PRIVATE` is on. Keep it on
+loopback, or use a strong `WEBSCAN_TOKEN` over HTTPS (a reverse proxy), and
+restrict the server's outbound network access.
 
 ## Extending it
 
@@ -445,8 +460,8 @@ misuse.
 
 webscan-light avoids hammering targets and public APIs:
 
-- **Scan reuse** — the web UI serves a recent identical scan (same tool + target
-  within `WEBSCAN_SCAN_TTL`, default 600s) instead of re-running; tick *Force
+- **Scan reuse** — the web UI serves a recent identical scan (same tool, target
+  and settings within `WEBSCAN_SCAN_TTL`, default 600s) instead of re-running; tick *Force
   fresh scan* to override. Set `WEBSCAN_SCAN_TTL=0` to disable.
 - **Vulnerability data** — NVD/EPSS/CISA-KEV and OSV results are cached on disk
   for 24h; `--offline` uses only the cache. DNS lookups are memoised per run.

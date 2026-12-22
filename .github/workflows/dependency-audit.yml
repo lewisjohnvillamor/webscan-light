@@ -1,0 +1,31 @@
+name: Dependency audit
+
+# Separate from CI because a new advisory can turn this red without any change here.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ["pyproject.toml", "requirements.txt", ".github/workflows/dependency-audit.yml"]
+  schedule:
+    - cron: "17 6 * * 1"  # Mondays
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pip-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install webscan-light as users get it
+        run: |
+          python -m venv target
+          target/bin/pip install --upgrade pip
+          target/bin/pip install ".[web,cli]"
+          pip install pip-audit
+      - name: Check installed packages against known CVEs
+        run: pip-audit --path "$(target/bin/python -c 'import site; print(site.getsitepackages()[0])')"
