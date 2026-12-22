@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from webscan.core.context import ScanContext
 from webscan.core.models import Confidence, Finding, Severity, Table
 from webscan.core.registry import check
-from webscan.data.signatures import SIGNATURES
+from webscan.data.signatures import SIGNATURES, Span
 
 from .common import misconfig
 
@@ -60,9 +60,9 @@ def _match_signature(signature: dict, context: ScanContext) -> Technology | None
                 tech.version = tech.version or _version_from(match)
 
     for page in context.html_pages:
-        body = page.response.text
+        body = page.body
         for pattern in signature.get("html") or []:
-            match = re.search(pattern, body)
+            match = pattern.search(body) if isinstance(pattern, Span) else re.search(pattern, body)
             if match:
                 matched = True
                 tech.version = tech.version or _version_from(match)

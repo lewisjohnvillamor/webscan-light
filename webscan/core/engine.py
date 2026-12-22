@@ -6,15 +6,16 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from urllib.parse import urldefrag
 
 from webscan.intel.feeds import Intel
 
 from . import tlsinfo
 from .context import ScanContext
-from .http import HttpClient, default_port, normalize_target
+from .http import HttpClient, default_port, normalize_target, same_origin
 from .models import ScanResult, ScanStats
 from .registry import all_checks, load_checks
-from .spider import crawl
+from .spider import crawl, same_site
 
 log = logging.getLogger("webscan")
 
@@ -61,14 +62,20 @@ def run_scan(options: ScanOptions, progress: ProgressHook | None = None) -> Scan
     client = HttpClient(**client_kwargs)
     client.bind_credentials(target)
 
-    _apply_auth(client, options, target, result)
+    applied = _apply_auth(client, options, target, result)
+    landing = _landing_url(client, options, target)
+    landing_port = default_port(landing).split("/")[0]
+    if landing_port not in result.ports:
+        result.ports.append(landing_port)
+    if applied and options.logged_in:
+        _check_logged_in(client, options, landing, result)
 
     def report(stage: str, done: int, total: int) -> None:
         if progress:
             progress(stage, done, total)
 
     report("Crawling", 0, 0)
-    crawl_result = crawl(client, target, max_pages=options.max_pages, max_depth=options.max_depth,
+    crawl_result = crawl(client, landing, max_pages=options.max_pages, max_depth=options.max_depth,
                          render=options.render, respect_robots=options.respect_robots)
     if not crawl_result.pages:
         probe = client.get(target)
@@ -80,11 +87,11 @@ def run_scan(options: ScanOptions, progress: ProgressHook | None = None) -> Scan
         return result
 
     report("Inspecting TLS", 0, 0)
-    tls = tlsinfo.inspect(target, timeout=options.timeout)
+    tls = tlsinfo.inspect(landing, timeout=options.timeout)
 
     intel = Intel(offline=options.offline)
     context = ScanContext(
-        target=target,
+        target=landing,
         client=client,
         crawl=crawl_result,
         tls=tls,
@@ -160,14 +167,41 @@ def _apply_auth(client: HttpClient, options: ScanOptions, target: str, result: S
             applied = True
         else:
             result.errors.append(f"Login POST to {options.login_url} failed: {resp.error}")
-    if applied and options.logged_in:
-        probe = client.get(target, cache=False)
-        if probe.ok and options.logged_in not in probe.text:
-            result.errors.append(
-                "Authentication may have failed: the logged-in indicator "
-                f"'{options.logged_in}' was not found on the target after login.")
     result.authentication = applied
     return applied
+
+
+def _check_logged_in(client: HttpClient, options: ScanOptions, url: str, result: ScanResult) -> None:
+    probe = client.get(url, cache=False)
+    if probe.ok and options.logged_in not in probe.text:
+        result.errors.append(
+            "Authentication may have failed: the logged-in indicator "
+            f"'{options.logged_in}' was not found on the target after login.")
+
+
+def _landing_url(client: HttpClient, options: ScanOptions, target: str) -> str:
+    """Where ``target`` redirects to, if that is still the same site (http->https, apex->www).
+
+    Checks judge this URL, so an HTTP address that redirects to HTTPS is not
+    reported as unencrypted. Credentials follow to the landing host, never from
+    HTTPS down to HTTP and never to another site.
+    """
+    first = client.get(target, cache=True)
+    if not first.ok or not same_site(target, first.url):
+        return target
+    final = urldefrag(first.url)[0]
+    downgraded = target.startswith("https://") and not final.startswith("https://")
+    if same_origin(target, final) or downgraded or not (options.cookie or options.extra_headers):
+        return final
+
+    client.bind_credentials(final)
+    if options.cookie:
+        client.set_cookie_string(options.cookie, final)
+    # The redirect dropped the credentials, so ``final`` may be a login page:
+    # enter the landing origin again where the redirect did, now authenticated.
+    entry = next((url for url in first.history if same_origin(url, final)), final)
+    again = client.get(entry, cache=True)
+    return urldefrag(again.url)[0] if again.ok and same_origin(again.url, final) else final
 
 
 def _run_check(spec, context: ScanContext, result: ScanResult) -> list:

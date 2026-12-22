@@ -41,9 +41,8 @@ def inspect(url: str, timeout: float = 10.0) -> dict[str, Any]:
         info["error_code"] = getattr(exc, "verify_code", None)
         _fill_untrusted(info, host, port, timeout)
     except (OSError, ssl.SSLError) as exc:
-        info["trusted"] = False
+        info["trusted"] = None  # no certificate was judged: refused, timed out, no shared protocol
         info["error"] = f"{type(exc).__name__}: {exc}"
-        _fill_untrusted(info, host, port, timeout)
 
     cert = info.get("cert") or {}
     if cert:

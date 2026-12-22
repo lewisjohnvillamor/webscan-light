@@ -75,7 +75,7 @@ class Classification:
         if self.cve:
             rows.append(("CVE", ", ".join(self.cve)))
         if self.cvss_v3 is not None:
-            rows.append(("CVSS V3", f"{self.cvss_v3:g}"))
+            rows.append(("CVSS V3", f"{self.cvss_v3:.1f}"))
         if self.cwe:
             rows.append(("CWE", ", ".join(self.cwe)))
         if self.owasp_2017:

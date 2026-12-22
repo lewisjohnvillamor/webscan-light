@@ -41,9 +41,11 @@ class RobotsPolicy:
             return cls.disabled(user_agent)
         if not getattr(resp, "ok", False) or not (resp.text or "").strip():
             return cls.disabled(user_agent)
+        # A BOM (or its Latin-1 decoding) would hide the first User-agent line.
+        text = resp.text.removeprefix("\ufeff").removeprefix("\u00ef\u00bb\u00bf")
         parser = RobotFileParser()
         try:
-            parser.parse(resp.text.splitlines())
+            parser.parse(text.splitlines())
         except Exception:  # noqa: BLE001
             return cls.disabled(user_agent)
         sitemaps = []
